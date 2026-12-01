@@ -1,0 +1,94 @@
+{
+  "samples": [
+    {
+      "index": 0,
+      "file": "sample-000.png",
+      "question": "How many buses are shown? Give a very brief answer.",
+      "truth": "1."
+    },
+    {
+      "index": 3,
+      "file": "sample-003.png",
+      "question": "How many women are there? Give a very brief answer.",
+      "truth": "3."
+    },
+    {
+      "index": 6,
+      "file": "sample-006.png",
+      "question": "Does the image validate the caption \"The apple is in front of the bird.\"? Answer yes or no.",
+      "truth": "Yes."
+    },
+    {
+      "index": 8,
+      "file": "sample-008.png",
+      "question": "Is the caption \"The person is touching the donut.\" a true representation of the image? Answer yes or no.",
+      "truth": "Yes."
+    },
+    {
+      "index": 9,
+      "file": "sample-009.png",
+      "question": "What is the color of the frisbee Be succinct.",
+      "truth": "Yellow."
+    },
+    {
+      "index": 11,
+      "file": "sample-011.png",
+      "question": "How many cups are there? Give a very brief answer.",
+      "truth": "2."
+    },
+    {
+      "index": 14,
+      "file": "sample-014.png",
+      "question": "How many trees are near the bench? Give a very brief answer.",
+      "truth": "1."
+    },
+    {
+      "index": 17,
+      "file": "sample-017.png",
+      "question": "How many people are seated? Give a very brief answer.",
+      "truth": "2."
+    },
+    {
+      "index": 20,
+      "file": "sample-020.png",
+      "question": "How many people are in the photo? Give a very brief answer.",
+      "truth": "1."
+    },
+    {
+      "index": 21,
+      "file": "sample-021.png",
+      "question": "Is \"The cake is beneath the hot dog.\" an appropriate description for the image? Answer yes or no.",
+      "truth": "No."
+    },
+    {
+      "index": 22,
+      "file": "sample-022.png",
+      "question": "Does the caption \"The hot dog is parallel to the bus.\" correctly depict the image? Answer yes or no.",
+      "truth": "No."
+    },
+    {
+      "index": 24,
+      "file": "sample-024.png",
+      "question": "How many boys are in the photo? Give a very brief answer.",
+      "truth": "3."
+    },
+    {
+      "index": 27,
+      "file": "sample-027.png",
+      "question": "Evaluate: Does the caption \"The person is at the left side of the oven.\" match the image? Answer yes or no.",
+      "truth": "No."
+    },
+    {
+      "index": 29,
+      "file": "sample-029.png",
+      "question": "How many poles have lights? Give a very brief answer.",
+      "truth": "3."
+    },
+    {
+      "index": 30,
+      "file": "sample-030.png",
+      "question": "How many children fight for control of the ball in a soccer match Concise answer only.",
+      "truth": "Two."
+    }
+  ]
+}

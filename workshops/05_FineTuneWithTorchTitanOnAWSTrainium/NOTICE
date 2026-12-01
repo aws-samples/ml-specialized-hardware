@@ -1,0 +1,59 @@
+AIM334: Advanced hands-on distributed training with AWS Trainium and PyTorch
+
+Copyright (c) 2026 Amazon.com and Affiliates.
+
+Material written for this workshop is licensed as follows:
+
+  - Source code, scripts and infrastructure as code: Apache License 2.0 (see LICENSE).
+  - Documentation and diagrams: Creative Commons Attribution 4.0 International (CC BY 4.0),
+    https://creativecommons.org/licenses/by/4.0/
+
+Files that carry a third-party copyright header keep that header and are licensed under
+the terms it states. They are not relicensed.
+
+1. torchtitan
+   Copyright (c) Meta Platforms, Inc. and affiliates.
+   License: BSD 3-Clause (text in third-party-licenses/torchtitan-BSD-3-Clause.txt)
+   Source: https://github.com/pytorch/torchtitan
+
+   Files under train/ with a "Copyright (c) Meta Platforms, Inc. and affiliates" header
+   were derived from torchtitan or follow its structure closely. Their headers refer to "the
+   LICENSE file in the root directory of this source tree": for those files, read that as
+   third-party-licenses/torchtitan-BSD-3-Clause.txt. torchtitan itself is installed from PyPI
+   (version 0.3.0) and is not modified.
+
+2. Hugging Face transformers: Qwen2-VL reference implementation
+   Copyright 2024 The Qwen team, Alibaba Group and the HuggingFace Inc. team. All rights reserved.
+   License: Apache License 2.0 (text in train/porting_qwen/reference/qwen2_vl/LICENSE)
+   Source: https://github.com/huggingface/transformers
+
+   The three .py files in train/porting_qwen/reference/qwen2_vl/ are unmodified copies,
+   kept for reading only. Their original headers are intact.
+
+3. Qwen2-VL-2B-Instruct model weights (lab 2.4)
+   Copyright 2024 Alibaba Cloud
+   License: Apache License 2.0 (text in third-party-licenses/Qwen2-VL-2B-Instruct-LICENSE.txt,
+   copied unchanged from the model repository)
+   Source: https://huggingface.co/Qwen/Qwen2-VL-2B-Instruct
+
+4. SmolVLM2-256M-Video-Instruct model weights
+   License: Apache License 2.0 (text in third-party-licenses/SmolVLM2-Apache-2.0.txt)
+   Source: https://huggingface.co/HuggingFaceTB/SmolVLM2-256M-Video-Instruct
+
+   The model repository does not ship a license file, so the Apache License 2.0 text is
+   included here. The workshop's reference model is a fine-tune of this model and is
+   provided under the same license.
+
+5. Training data: the_cauldron, TallyQA, COCO-QA and VSR subsets
+   Source: https://huggingface.co/datasets/HuggingFaceM4/the_cauldron
+
+   The dataset card says each sub-dataset is governed by its own licensing conditions, and
+   that the Cauldron's prompts are licensed under CC BY 4.0. The licenses shown on the
+   original dataset repositories are:
+
+   - TallyQA   Apache License 2.0   https://github.com/manoja328/TallyQA_dataset
+   - COCO-QA   MIT License          https://github.com/renmengye/imageqa-public
+   - VSR       Apache License 2.0   https://github.com/cambridgeltl/visual-spatial-reasoning
+
+   These are repository licenses. The images come from upstream sources (for example MS COCO
+   and Visual Genome) that have their own terms.

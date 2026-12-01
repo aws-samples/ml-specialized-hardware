@@ -1,0 +1,24 @@
+# Copyright (c) 2026 Amazon.com and Affiliates.
+# SPDX-License-Identifier: Apache-2.0
+
+# Python dependencies for the `train` package: running public torchtitan on
+# AWS Trainium (Neuron). These are the framework/app packages only.
+#
+# The workshop container already ships these in /opt/venv, so you do not install this file
+# there. It records what the environment must contain.
+#
+# The Neuron stack -- torch (the Trainium build, 2.14), torch_neuronx, neuronx-cc,
+# nki -- comes from the AWS Neuron SDK and MUST be installed FIRST. torchtitan pulls
+# torchdata, which depends on torch>=2; with the Trainium torch already present it is left
+# untouched, but installing this file before the Neuron stack would pull a plain CPU/CUDA
+# torch. To rebuild an environment by hand, install the Neuron stack first, then:
+#
+#   pip install -r train/requirements.txt    # this file
+#
+# torch itself is intentionally NOT pinned here -- it comes from the Neuron stack.
+
+torchtitan==0.3.0    # pulls torchdata, datasets, tokenizers, safetensors, tyro,
+                     #   tensorboard, wandb, einops, pillow, spmd_types==0.2.3
+trackio              # offline metrics logging used by the launchers
+transformers         # HF processor/model for the smolvlm2 eval + tokenizer path
+num2words            # smolvlm2 VQA dataset preparation

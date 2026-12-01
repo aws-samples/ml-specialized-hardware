@@ -1,0 +1,3 @@
+# Datasets are downloaded by ../00_download_dataset.sh and never committed.
+*
+!.gitignore

@@ -1,6 +1,6 @@
 # How to reduce costs and improve performance of your Machine Learning (ML) workloads?
 
-In this repo you'll learn how to use [AWS Trainium](https://aws.amazon.com/machine-learning/trainium/) and [AWS Inferentia](https://aws.amazon.com/machine-learning/inferentia/) with [Amazon SageMaker](https://aws.amazon.com/sagemaker/) and [Hugging Face Optimum Neuron](https://huggingface.co/docs/optimum-neuron/index), to optimize your ML workloads! Here you find workshops, tutorials, blog post content, etc. you can use to learn and inspire your own solution.
+In this repo you'll learn how to use [AWS Trainium](https://aws.amazon.com/machine-learning/trainium/) and [AWS Inferentia](https://aws.amazon.com/machine-learning/inferentia/) with [Amazon SageMaker](https://aws.amazon.com/sagemaker/), [Hugging Face Optimum Neuron](https://huggingface.co/docs/optimum-neuron/index) and [TorchTitan](https://github.com/pytorch/torchtitan), to optimize your ML workloads! Here you find workshops, tutorials, blog post content, etc. you can use to learn and inspire your own solution.
 
 
 The content you find here is focused on particular use cases. If you're looking for standalone model samples for inference and training, please check this other repo: https://github.com/aws-neuron/aws-neuron-samples. 
@@ -13,6 +13,7 @@ The content you find here is focused on particular use cases. If you're looking 
 |[Adapting LLMs for domain-aware applications with AWS Trainium post-training](workshops/02_DomainAdaptation)|Learn how to adapt a pre-trained model to your own business needs and add a conversational interface your customers can interact with|
 |[Building Custom Accelerator Kernels with AWS Neuron Kernel Interface (NKI)](workshops/03_NKIWorkshop)|Learn how to use the Neuron Kernel Interface (NKI) to write kernels for Neuron accelerators|
 |[Learn how to reduce costs with AWS Inferentia chips when serving Automatic Speech Recognition models](workshops/04_ReducingCostsWithInferentia)|Learn how to use HuggingFace Optimum Neuron and Manual Porting approaches to compile ASR models and how to deploy them in AWS Inferentia chips.|
+|[Fine-tune a vision-language model with TorchTitan on AWS Trainium](workshops/05_FineTuneWithTorchTitanOnAWSTrainium)|Learn how to fine-tune SmolVLM2 on visual question answering with PyTorch-native TorchTitan on AWS Trainium (trn2), profile it with Neuron Explorer, and port your own model (e.g. Qwen2-VL).|
 
 
 These workshops are supported by **AWS Workshop Studio**
