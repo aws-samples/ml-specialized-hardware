@@ -1,0 +1,1722 @@
+diff --git a/src/nkilib_src/nkilib/core/moe/moe_cte/bwmm_shard_on_I.py b/src/nkilib_src/nkilib/core/moe/moe_cte/bwmm_shard_on_I.py
+index d4f4ba0..fc6e5e0 100644
+--- a/src/nkilib_src/nkilib/core/moe/moe_cte/bwmm_shard_on_I.py
++++ b/src/nkilib_src/nkilib/core/moe/moe_cte/bwmm_shard_on_I.py
+@@ -20,6 +20,7 @@ import nki
+ import nki.isa as nisa
+ import nki.language as nl
+ 
++from ...utils.allocator import sizeinbytes
+ from ...utils.common_types import ActFnType, ExpertAffinityScaleMode
+ from ...utils.kernel_assert import kernel_assert
+ from ...utils.kernel_helpers import div_ceil
+@@ -62,6 +63,10 @@ _MAX_HIDDEN_SIZE = 8192
+ _I_TP_DIVISOR = 16
+ # Maximum H columns of down_proj_weight loaded per H tile
+ _MAX_H_TILE_SIZE = 1024
++# skip_gate_proj only: when the per-shard up-projection weight slab [H, I_TP_sharded] needs more than this many bytes
++# per partition, the up weights are loaded in I_TP chunks of about _GUP_WEIGHT_CHUNK_BYTES per partition instead.
++_MAX_GUP_WEIGHT_SLAB_BYTES = 112 * 1024
++_GUP_WEIGHT_CHUNK_BYTES = 32 * 1024
+ 
+ 
+ @nki.jit
+@@ -99,6 +104,8 @@ def blockwise_mm_baseline_shard_intermediate(
+     expert_affinity_multiply_on_I: bool = False,
+     accumulation_dtype: nl.DType | None = None,
+     skip_gate_proj: bool = False,
++    expert_output_norm_scale: nl.NkiTensor | None = None,
++    expert_output_norm_eps: float = 1e-12,
+ ):
+     """
+     Blockwise matrix multiplication kernel for Mixture of Experts (MoE) with intermediate dimension sharding.
+@@ -162,6 +169,14 @@ def blockwise_mm_baseline_shard_intermediate(
+             Defaults to the dtype of hidden_states when None. If it differs from hidden_states.dtype, the
+             accumulation is upcast and cast back to the I/O dtype before return.
+         skip_gate_proj (bool): Skip the gate projection and compute only the up projection (default: False).
++            gate_up_proj_weight may then be the padded [E, H, 2, I_TP] (gate half unread) or the compact up-only
++            [E, H, 1, I_TP] / [E, H, I_TP] layout; with the compact layout a per-channel gate_up_proj_scale is
++            [E, 1, I_TP] and a per-tensor one [E, 1, 1].
++        expert_output_norm_scale (nl.tensor, optional): [E, H] fp32 per-expert scale of an RMSNorm over the full H
++            applied to each block's down projection output after the cross-core reduction and the down bias, before
++            expert affinity scaling and accumulation: y * rsqrt(mean_H(y^2) + eps) * scale[expert].
++            Requires POST_SCALE or NO_SCALE affinity scaling and expert_affinity_multiply_on_I=False.
++        expert_output_norm_eps (float): Epsilon of the expert output RMSNorm (default: 1e-12).
+ 
+     Returns:
+         When checkpoint_activation=False:
+@@ -229,6 +244,9 @@ def blockwise_mm_baseline_shard_intermediate(
+             if linear_bias:
+                 block_output += down_bias[block_expert]
+ 
++            if expert_output_norm_scale != None:
++                block_output = rmsnorm(block_output, axis=H) * expert_output_norm_scale[block_expert]
++
+             # Step 8: Apply expert affinity scaling (POST_SCALE mode)
+             if scaling_mode == POST_SCALE:
+                 expert_affinity = expert_affinities_masked[token_indices, block_expert]
+@@ -256,6 +274,38 @@ def blockwise_mm_baseline_shard_intermediate(
+     dims = DimensionSizes(T=T, H=H, B=B, E=E, N=N, I_TP=_I_TP)
+     dims.derive_all_dims()
+ 
++    # Compact up-only gate/up layout (skip_gate_proj): [E, H, I_TP] is viewed as [E, H, 1, I_TP]
++    if len(gate_up_proj_weight.shape) == 3:
++        kernel_assert(
++            skip_gate_proj,
++            f"3D gate_up_proj_weight {gate_up_proj_weight.shape} (compact up-only layout) requires skip_gate_proj=True",
++        )
++        gate_up_proj_weight = gate_up_proj_weight.reshape(
++            (gate_up_proj_weight.shape[0], gate_up_proj_weight.shape[1], 1, gate_up_proj_weight.shape[2])
++        )
++    gate_up_n_slots = gate_up_proj_weight.shape[2]
++    kernel_assert(
++        gate_up_n_slots == 2 or (gate_up_n_slots == 1 and skip_gate_proj),
++        f"gate_up_proj_weight must be [E, H, 2, I_TP], or [E, H, 1, I_TP] with skip_gate_proj=True "
++        f"({gate_up_proj_weight.shape=}, {skip_gate_proj=})",
++    )
++    if gate_up_n_slots == 1:
++        kernel_assert(not is_block_quant, "Block quantization does not support the compact up-only gate/up layout")
++    if expert_output_norm_scale != None:
++        kernel_assert(
++            not expert_affinity_multiply_on_I,
++            "expert_output_norm_scale requires expert_affinity_multiply_on_I=False (the norm would cancel the affinity)",
++        )
++        kernel_assert(
++            expert_affinities_scaling_mode == ExpertAffinityScaleMode.POST_SCALE
++            or expert_affinities_scaling_mode == ExpertAffinityScaleMode.NO_SCALE,
++            f"expert_output_norm_scale requires POST_SCALE or NO_SCALE affinity scaling ({expert_affinities_scaling_mode=})",
++        )
++        kernel_assert(
++            tuple(expert_output_norm_scale.shape) == (E, H),
++            f"expert_output_norm_scale must be [E, H]=[{E}, {H}], got {expert_output_norm_scale.shape}",
++        )
++
+     inps = InputTensors(
+         hidden_states=hidden_states,
+         gate_up_proj_weight=gate_up_proj_weight,
+@@ -277,12 +327,13 @@ def blockwise_mm_baseline_shard_intermediate(
+         token_position_to_id=token_position_to_id,
+         block_to_expert=block_to_expert,
+         expert_affinities_masked=expert_affinities_masked,
++        expert_output_norm_scale=expert_output_norm_scale,
+     )
+ 
+     # Pre-reshape scale tensors at entry point (direct params work with .reshape(); inps.X doesn't).
+     # Per-channel uses E2I; block-256 uses the flat layout. Per-tensor needs no reshape.
+     if gate_up_proj_scale is not None and not is_per_tensor and not is_block_quant:
+-        inps.gate_up_proj_scale_E2I = gate_up_proj_scale.reshape((dims.E, 2, dims.I_TP))
++        inps.gate_up_proj_scale_E2I = gate_up_proj_scale.reshape((dims.E, gate_up_n_slots, dims.I_TP))
+     if gate_up_proj_scale is not None and is_block_quant:
+         H_blocks = dims.H // BLOCK_QUANT_SIZE
+         I_blocks_total = dims.I_TP // BLOCK_QUANT_SIZE
+@@ -320,6 +371,9 @@ def blockwise_mm_baseline_shard_intermediate(
+         quant_is_per_tensor=is_per_tensor,
+         is_block_quant=is_block_quant,
+         accumulation_dtype=accumulation_dtype if accumulation_dtype is not None else hidden_states.dtype,
++        gate_up_n_slots=gate_up_n_slots,
++        expert_output_norm=expert_output_norm_scale != None,
++        expert_output_norm_eps=expert_output_norm_eps,
+     )
+     check_blockwise_mm_shard_I_kernel_compatibility(dims, configs)
+ 
+@@ -1024,7 +1078,8 @@ def compute_one_block(
+             # Block quant scales loaded in batch below, before projection call
+             gate_up_scale = None  # not used for block quant
+         elif quant_is_per_tensor:
+-            # Per-tensor quant: scale shape [E, 2, 1] — one scalar per expert per projection
++            # Per-tensor quant: scale shape [E, 2, 1] (compact up-only layout: [E, 1, 1]) — one scalar per expert per projection
++            n_slots = cfg.gate_up_n_slots
+             gate_up_scale_per_tensor = []
+             for gate_or_up in range(2):
+                 if cfg.skip_gate_proj and gate_or_up == 0:
+@@ -1033,9 +1088,9 @@ def compute_one_block(
+                 s = nl.ndarray((TILE_SIZE, 1), dtype=nl.float32, buffer=nl.sbuf)
+                 nisa.dma_copy(
+                     dst=s[0:1, 0:1],
+-                    src=inps.gate_up_proj_scale.reshape((dims.E, 2)).ap(
+-                        pattern=[[2, 1], [1, 1]],
+-                        offset=gate_or_up,
++                    src=inps.gate_up_proj_scale.reshape((dims.E, n_slots)).ap(
++                        pattern=[[n_slots, 1], [1, 1]],
++                        offset=gate_or_up if n_slots == 2 else 0,
+                         scalar_offset=block_expert,
+                         indirect_dim=0,
+                     ),
+@@ -1049,7 +1104,8 @@ def compute_one_block(
+                 gate_up_scale.append([gate_up_scale_per_tensor[0], gate_up_scale_per_tensor[1]])
+             gate_up_block_scale = None
+         else:
+-            # Per-channel quant: scale shape [E, 1, 2*I_TP]
++            # Per-channel quant: scale shape [E, 1, 2*I_TP] (compact up-only layout: [E, 1, I_TP])
++            n_slots = cfg.gate_up_n_slots
+             gate_up_scale = []
+             for _ in range(dims.GUP_N_TILES):
+                 tmp = []
+@@ -1057,7 +1113,7 @@ def compute_one_block(
+                     tmp.append(nl.ndarray((TILE_SIZE, 1), dtype=nl.float32, buffer=nl.sbuf))
+                 gate_up_scale.append(tmp)
+ 
+-            gate_up_proj_scale_reshaped = inps.gate_up_proj_scale.reshape((dims.E, 2, dims.I_TP))
++            gate_up_proj_scale_reshaped = inps.gate_up_proj_scale.reshape((dims.E, n_slots, dims.I_TP))
+ 
+             for gup_tile_idx in range(dims.GUP_N_TILES):
+                 for gate_or_up in range(2):
+@@ -1070,7 +1126,7 @@ def compute_one_block(
+                         dst=gate_up_scale[gup_tile_idx][gate_or_up][0:num_elems, :],
+                         src=gate_up_proj_scale_reshaped.ap(
+                             pattern=[[1, num_elems], [1, 1]],
+-                            offset=gate_or_up * dims.I_TP + elem_offset,
++                            offset=(gate_or_up if n_slots == 2 else 0) * dims.I_TP + elem_offset,
+                             scalar_offset=block_expert,
+                             indirect_dim=0,
+                         ),
+@@ -1354,7 +1410,7 @@ def compute_gate_and_up_projections_shard_on_intermediate(
+     linearized_h_tripcount = div_ceil(dims.H, TILE_SIZE)
+ 
+     gate_and_up_proj_res_sbuf_lst = []
+-    for gate_or_up in range(2):
++    for gate_or_up in range(2 if not cfg.skip_gate_proj else 1):
+         psum_lst = []
+         for psum_tile_idx in range(n_psum_tile):
+             i_lst = []
+@@ -1362,6 +1418,24 @@ def compute_gate_and_up_projections_shard_on_intermediate(
+                 i_lst.append(nl.ndarray((TILE_SIZE, free_size), dtype=nl.float32, buffer=nl.sbuf))
+             psum_lst.append(i_lst)
+         gate_and_up_proj_res_sbuf_lst.append(psum_lst)
++    if cfg.skip_gate_proj:
++        # The gate slot [0] is never read or written when skip_gate_proj (only its tile shape is queried);
++        # alias it to the up tiles [1] instead of allocating SBUF for it.
++        gate_and_up_proj_res_sbuf_lst.append(gate_and_up_proj_res_sbuf_lst[0])
++
++    # skip_gate_proj with a large up-weight slab: load the up weights per chunk of I tiles instead of the
++    # whole [H, I_TP_sharded] slab, so the SBUF footprint stays bounded (e.g. H=8192, I_TP_sharded=2048).
++    w_dsize = sizeinbytes(cfg.weight_dtype)
++    gup_w_bytes_per_i_tile = h_outer_tripcount * h_inner_tripcount * TILE_SIZE * w_dsize
++    chunk_gup_weights = (
++        cfg.skip_gate_proj
++        and not cfg.fuse_gate_and_up_load
++        and not cfg.is_block_quant
++        and GUP_N_TILES * gup_w_bytes_per_i_tile > _MAX_GUP_WEIGHT_SLAB_BYTES
++    )
++    gup_w_chunk_tiles = GUP_N_TILES
++    if chunk_gup_weights:
++        gup_w_chunk_tiles = max(1, _GUP_WEIGHT_CHUNK_BYTES // gup_w_bytes_per_i_tile)
+ 
+     if cfg.linear_bias:
+         gate_up_bias = nl.ndarray((2, dims.I_TP_sharded), dtype=cfg.compute_dtype, buffer=nl.sbuf)
+@@ -1415,7 +1489,7 @@ def compute_gate_and_up_projections_shard_on_intermediate(
+     for gate_or_up in range(2):
+         if cfg.skip_gate_proj and gate_or_up == 0:
+             continue
+-        if not cfg.fuse_gate_and_up_load:
++        if not cfg.fuse_gate_and_up_load and not chunk_gup_weights:
+             gate_up_weights = load_gate_up_proj_weights_shard_intermediate(
+                 gate_or_up=gate_or_up,
+                 gate_up_proj_weight=inps.gate_up_proj_weight,
+@@ -1445,6 +1519,23 @@ def compute_gate_and_up_projections_shard_on_intermediate(
+         for i_tile_idx in range(GUP_N_TILES):
+             i_start = TILE_SIZE * i_tile_idx
+             num_i_tile = min(TILE_SIZE, dims.I_TP_sharded - TILE_SIZE * i_tile_idx)
++            # Column of i_start inside the loaded weight buffer (differs from i_start only when chunking)
++            w_i_start = i_start
++            if chunk_gup_weights:
++                w_chunk_start = TILE_SIZE * gup_w_chunk_tiles * (i_tile_idx // gup_w_chunk_tiles)
++                w_i_start = i_start - w_chunk_start
++                if i_tile_idx % gup_w_chunk_tiles == 0:
++                    gate_up_weights = load_gate_up_proj_weights_shard_intermediate(
++                        gate_or_up=gate_or_up,
++                        gate_up_proj_weight=inps.gate_up_proj_weight,
++                        block_expert=block_expert,
++                        cfg=cfg,
++                        num_shards=dims.NUM_SHARDS,
++                        shard_id=shard_id,
++                        load_dst=None,
++                        i_col_offset=w_chunk_start,
++                        i_col_size=min(TILE_SIZE * gup_w_chunk_tiles, dims.I_TP_sharded - w_chunk_start),
++                    )
+ 
+             col_psum = None
+             if gup_block_scale is None:
+@@ -1550,7 +1641,7 @@ def compute_gate_and_up_projections_shard_on_intermediate(
+                                     nisa.tensor_copy(
+                                         dst=gate_up_weights_upcasted,
+                                         src=gate_up_weights[h_outer_idx][
+-                                            0:TILE_SIZE, h_inner_idx, 0, i_start : i_start + num_i_tile
++                                            0:TILE_SIZE, h_inner_idx, 0, w_i_start : w_i_start + num_i_tile
+                                         ],
+                                     )
+                                 nisa.nc_matmul(
+@@ -1581,7 +1672,7 @@ def compute_gate_and_up_projections_shard_on_intermediate(
+                                             0:TILE_SIZE,
+                                             h_inner_idx,
+                                             0,
+-                                            i_start : i_start + num_i_tile,
++                                            w_i_start : w_i_start + num_i_tile,
+                                         ],
+                                         moving=block_hidden_states_T[h_outer_idx][h_inner_idx][
+                                             0:TILE_SIZE, b_psum_idx, 0:free_size
+@@ -1794,18 +1885,23 @@ def load_gate_up_proj_weights_shard_intermediate(
+     num_shards: int,
+     shard_id: int,
+     load_dst: list[nl.NkiTensor] | None = None,
++    i_col_offset: int = 0,
++    i_col_size: int | None = None,
+ ):
+     """
+     Return nested list structure equivalent to [h_outer_tripcount, h_inner_tripcount, TILE_SIZE, N_WEIGHTS, I_TP_sharded]
+ 
+     Args:
+         gate_or_up (int): Selects gate (0) or up (1) weights when gate and up are loaded separately. Must be 0 when cfg.fuse_gate_and_up_load is True.
+-        gate_up_proj_weight (nl.NkiTensor): Gate and up projection weights in HBM. Read as 4D with dims (_, H, _, I_TP), indexed on dim 0 by block_expert.
++        gate_up_proj_weight (nl.NkiTensor): Gate and up projection weights in HBM. Read as 4D with dims (_, H, n_slots, I_TP), indexed on dim 0 by block_expert.
++            n_slots is 2 (gate, up) or 1 (compact up-only layout, skip_gate_proj; slot 0 is read whatever gate_or_up).
+         block_expert (nl.NkiTensor): Expert index for the current block, used as the indirect scalar offset on dim 0 of gate_up_proj_weight.
+         cfg (Configs): Kernel configuration. Uses fuse_gate_and_up_load, weight_dtype and skip_dma.skip_weight.
+         num_shards (int): Number of shards the intermediate dimension I_TP is split over.
+         shard_id (int): Index of this shard. Selects the I_TP slice starting at (I_TP // num_shards) * shard_id.
+         load_dst (list[nl.NkiTensor] | None): Optional preallocated SBUF destination list. If None, a list of h_outer_tripcount tensors is allocated.
++        i_col_offset (int): First column, relative to this shard's I_TP slice, to load (non-fused load only; default 0).
++        i_col_size (int | None): Number of columns to load starting at i_col_offset (default: the whole shard slice).
+ 
+     Returns:
+         list[nl.NkiTensor]: load_dst, a list of h_outer_tripcount SBUF tensors, each of shape (TILE_SIZE, h_inner_tripcount, N_WEIGHTS, I_TP_per_shard)
+@@ -1822,9 +1918,22 @@ def load_gate_up_proj_weights_shard_intermediate(
+     else:
+         N_WEIGHTS = 1
+ 
+-    _, H, _, _I_TP = gate_up_proj_weight.shape
++    _, H, n_slots, _I_TP = gate_up_proj_weight.shape
+     I_TP_per_shard = _I_TP // num_shards
+     I_TP_offset = I_TP_per_shard * shard_id
++    if cfg.fuse_gate_and_up_load:
++        kernel_assert(n_slots == 2, f"fused gate/up load requires the [E, H, 2, I_TP] layout ({n_slots=})")
++        kernel_assert(
++            i_col_offset == 0 and i_col_size == None, "fused gate/up load does not support partial column loads"
++        )
++    slot = gate_or_up if n_slots == 2 else 0
++    if i_col_size != None:
++        kernel_assert(
++            i_col_offset + i_col_size <= I_TP_per_shard,
++            f"column range [{i_col_offset}, {i_col_offset + i_col_size}) exceeds the shard slice {I_TP_per_shard}",
++        )
++        I_TP_offset = I_TP_offset + i_col_offset
++        I_TP_per_shard = i_col_size
+     h_outer_tripcount = div_ceil(H, PSUM_SIZE)
+     h_inner_tripcount = PSUM_SIZE // TILE_SIZE
+ 
+@@ -1862,11 +1971,11 @@ def load_gate_up_proj_weights_shard_intermediate(
+                     oob_mode=nisa.oob_mode.skip if cfg.skip_dma.skip_weight else nisa.oob_mode.error,
+                 )
+             else:
+-                offset = load_p_offset * (2 * _I_TP) + gate_or_up * _I_TP + I_TP_offset
++                offset = load_p_offset * (n_slots * _I_TP) + slot * _I_TP + I_TP_offset
+                 nisa.dma_copy(
+                     dst=load_dst[h_i][0:num_p_elems, h_j, 0:N_WEIGHTS, 0:I_TP_per_shard],
+                     src=gate_up_proj_weight.ap(
+-                        pattern=[[2 * _I_TP, num_p_elems], [_I_TP, N_WEIGHTS], [1, I_TP_per_shard]],
++                        pattern=[[n_slots * _I_TP, num_p_elems], [_I_TP, N_WEIGHTS], [1, I_TP_per_shard]],
+                         offset=offset,
+                         scalar_offset=block_expert,
+                         indirect_dim=0,
+@@ -2527,8 +2636,25 @@ def compute_down_proj_shard_on_intermediate(
+                     dst=block_new_lnc_recv_sbuf_lst[b_shard_tile_idx][0:TILE_SIZE, 0 : dims.H],
+                 )
+     else:
+-        for b_shard_tile_idx in range(dims.NUM_B_TILES_SHARDED):
++        if cfg.expert_output_norm:
++            # The bias goes inside the norm: y = rmsnorm(x @ W_down + b_down) * w[expert], then affinity scaling.
+             if cfg.linear_bias:
++                for b_shard_tile_idx in range(dims.NUM_B_TILES_SHARDED):
++                    nisa.tensor_tensor(
++                        data1=block_new_lnc_recv_sbuf_lst[b_shard_tile_idx][0:TILE_SIZE, 0 : dims.H],
++                        data2=down_bias_broadcasted[0:TILE_SIZE, 0 : dims.H],
++                        op=nl.add,
++                        dst=block_new_lnc_recv_sbuf_lst[b_shard_tile_idx][0:TILE_SIZE, 0 : dims.H],
++                    )
++            _apply_expert_output_rmsnorm_shard_on_I(
++                block_out_lst=block_new_lnc_recv_sbuf_lst,
++                norm_scale=inps.expert_output_norm_scale,
++                norm_eps=cfg.expert_output_norm_eps,
++                block_expert=block_expert,
++                dims=dims,
++            )
++        for b_shard_tile_idx in range(dims.NUM_B_TILES_SHARDED):
++            if cfg.linear_bias and not cfg.expert_output_norm:
+                 nisa.tensor_tensor(
+                     data1=block_new_lnc_recv_sbuf_lst[b_shard_tile_idx][0:TILE_SIZE, 0 : dims.H],
+                     data2=down_bias_broadcasted[0:TILE_SIZE, 0 : dims.H],
+@@ -2564,6 +2690,101 @@ def compute_down_proj_shard_on_intermediate(
+     return block_new_lnc_recv_sbuf_lst
+ 
+ 
++# H columns processed per step of the expert output RMSNorm (bounds its fp32 scratch to 4 KiB per partition)
++_EXPERT_OUT_NORM_H_CHUNK = 1024
++
++
++def _apply_expert_output_rmsnorm_shard_on_I(
++    block_out_lst: list[nl.NkiTensor],
++    norm_scale: nl.NkiTensor,
++    norm_eps: float,
++    block_expert: nl.NkiTensor,
++    dims: DimensionSizes,
++):
++    """
++    Apply a per-expert RMSNorm over the full H, in place, to this shard's reduced down projection tiles.
++
++    After the cross-core exchange each shard owns complete [TILE_SIZE tokens, H] rows, so the norm is a
++    per-partition free-axis reduction and needs no cross-core communication.
++
++    Args:
++        block_out_lst (list[nl.NkiTensor]): NUM_B_TILES_SHARDED SBUF tiles of shape (TILE_SIZE, H), tokens on
++            partitions. Overwritten with y * rsqrt(mean_H(y^2) + norm_eps) * norm_scale[block_expert].
++        norm_scale (nl.NkiTensor): [E, H] fp32 per-expert scale in HBM.
++        norm_eps (float): Epsilon added to the mean of squares.
++        block_expert (nl.NkiTensor): Expert index of the block, indirect row offset into norm_scale.
++        dims (DimensionSizes): Uses H.
++
++    Notes:
++        - Statistics are computed in fp32; the result is written back in the tile dtype.
++        - SBUF use is bounded by _EXPERT_OUT_NORM_H_CHUNK (fp32 square scratch plus the broadcast scale chunk),
++          independent of H.
++    """
++    H = dims.H
++    h_chunk = min(_EXPERT_OUT_NORM_H_CHUNK, H)
++    n_h_chunks = div_ceil(H, h_chunk)
++    num_tiles = len(block_out_lst)
++
++    # Step 1: inv_rms[t] = rsqrt(sum_h(y[t, h]^2) / H + eps), per token (partition)
++    sq_scratch = nl.ndarray((TILE_SIZE, h_chunk), dtype=nl.float32, buffer=nl.sbuf)
++    partial_sumsq = nl.ndarray((TILE_SIZE, 1), dtype=nl.float32, buffer=nl.sbuf)
++    inv_rms_lst = []
++    for tile_idx in range(num_tiles):
++        inv_rms = nl.ndarray((TILE_SIZE, 1), dtype=nl.float32, buffer=nl.sbuf)
++        for h_chunk_idx in range(n_h_chunks):
++            h_start = h_chunk_idx * h_chunk
++            h_size = min(h_chunk, H - h_start)
++            nisa.activation_reduce(
++                dst=sq_scratch[0:TILE_SIZE, 0:h_size],
++                op=nl.square,
++                data=block_out_lst[tile_idx][0:TILE_SIZE, h_start : h_start + h_size],
++                reduce_op=nl.add,
++                reduce_res=inv_rms[0:TILE_SIZE, 0:1] if h_chunk_idx == 0 else partial_sumsq[0:TILE_SIZE, 0:1],
++            )
++            if h_chunk_idx > 0:
++                nisa.tensor_tensor(
++                    dst=inv_rms[0:TILE_SIZE, 0:1],
++                    data1=inv_rms[0:TILE_SIZE, 0:1],
++                    data2=partial_sumsq[0:TILE_SIZE, 0:1],
++                    op=nl.add,
++                )
++        nisa.activation(
++            dst=inv_rms[0:TILE_SIZE, 0:1],
++            op=nl.rsqrt,
++            data=inv_rms[0:TILE_SIZE, 0:1],
++            scale=1.0 / H,
++            bias=norm_eps,
++        )
++        inv_rms_lst.append(inv_rms)
++
++    # Step 2: y[t, h] = y[t, h] * inv_rms[t] * scale[expert, h], one H chunk of the scale at a time
++    for h_chunk_idx in range(n_h_chunks):
++        h_start = h_chunk_idx * h_chunk
++        h_size = min(h_chunk, H - h_start)
++        scale_row = nl.ndarray((1, h_size), dtype=nl.float32, buffer=nl.sbuf)
++        nisa.dma_copy(
++            dst=scale_row[0:1, 0:h_size],
++            src=norm_scale.ap(
++                pattern=[[H, 1], [1, h_size]],
++                offset=h_start,
++                scalar_offset=block_expert,
++                indirect_dim=0,
++            ),
++            oob_mode=nisa.oob_mode.error,
++        )
++        scale_bc = nl.ndarray((TILE_SIZE, h_size), dtype=nl.float32, buffer=nl.sbuf)
++        stream_shuffle_broadcast(scale_row, scale_bc)
++        for tile_idx in range(num_tiles):
++            nisa.scalar_tensor_tensor(
++                dst=block_out_lst[tile_idx][0:TILE_SIZE, h_start : h_start + h_size],
++                data=block_out_lst[tile_idx][0:TILE_SIZE, h_start : h_start + h_size],
++                op0=nl.multiply,
++                operand0=inv_rms_lst[tile_idx][0:TILE_SIZE, 0:1],
++                op1=nl.multiply,
++                operand1=scale_bc[0:TILE_SIZE, 0:h_size],
++            )
++
++
+ def load_down_proj_weight_shard_intermediate_H_tile(
+     down_proj_weight: nl.NkiTensor,
+     block_expert: nl.NkiTensor,
+diff --git a/src/nkilib_src/nkilib/core/moe/moe_cte/moe_cte.py b/src/nkilib_src/nkilib/core/moe/moe_cte/moe_cte.py
+index 6fc22f7..c7bdec9 100644
+--- a/src/nkilib_src/nkilib/core/moe/moe_cte/moe_cte.py
++++ b/src/nkilib_src/nkilib/core/moe/moe_cte/moe_cte.py
+@@ -23,6 +23,7 @@ import nki.language as nl
+ 
+ from ....experimental.moe.moe_cte.bwmm_shard_on_block_v2 import bwmm_shard_on_block as bwmm_shard_on_block_v2
+ from ...utils.common_types import ActFnType, ExpertAffinityScaleMode, QuantizationType
++from ...utils.kernel_assert import kernel_assert
+ from ...utils.logging import get_logger
+ from .bwmm_shard_on_block import bwmm_shard_on_block
+ from .bwmm_shard_on_block_mx import bwmm_shard_on_block_mx, bwmm_shard_on_block_mx_v2
+@@ -319,6 +320,8 @@ def moe_cte(
+     ep_rank: nl.NkiTensor | None = None,
+     accumulation_dtype: nl.DType | None = None,
+     skip_gate_proj: bool = False,
++    expert_output_norm_scale: nl.NkiTensor | None = None,
++    expert_output_norm_eps: float = 1e-12,
+ ):
+     """
+     Unified entry point for MoE CTE blockwise matrix multiplication kernels.
+@@ -386,7 +389,12 @@ def moe_cte(
+             For shard_on_i_hybrid and shard_on_i_dropping it only sets the on-chip partial and reduction dtype.
+             Defaults to the dtype of hidden_states when None.
+         skip_gate_proj (bool): Skip the gate projection and compute only the up projection (default: False).
+-            Currently not forwarded to any kernel by this entry point.
++            Forwarded to shard_on_i only, where gate_up_proj_weight may also use the compact up-only
++            [E, H, 1, I_TP] / [E, H, I_TP] layout (per-channel scale [E, 1, I_TP]). Ignored by other implementations.
++        expert_output_norm_scale (nl.NkiTensor, optional): [E, H] fp32 per-expert scale of an RMSNorm over H applied
++            to each expert's down projection output before affinity scaling and accumulation. shard_on_i only;
++            requires POST_SCALE or NO_SCALE and expert_affinity_multiply_on_I=False.
++        expert_output_norm_eps (float): Epsilon of the expert output RMSNorm (default: 1e-12).
+ 
+     Returns:
+         output (nl.NkiTensor): Expert-processed token representations in HBM
+@@ -429,6 +437,11 @@ def moe_cte(
+         if down_proj_scale is None:
+             down_proj_scale = quant_cfg.down_proj_scale
+ 
++    kernel_assert(
++        expert_output_norm_scale == None or sharding_spec.implementation == MoECTEImplementation.shard_on_i,
++        f"expert_output_norm_scale is only supported by shard_on_i ({sharding_spec.implementation=})",
++    )
++
+     if sharding_spec.implementation == MoECTEImplementation.shard_on_block:
+         logger.info(f"bwmm_shard_block_branch")
+         cfg = sharding_spec.shard_on_block or ShardOnBlockConfig()
+@@ -512,6 +525,9 @@ def moe_cte(
+             checkpoint_activation=cfg.checkpoint_activation,
+             expert_affinity_multiply_on_I=cfg.expert_affinity_multiply_on_I,
+             accumulation_dtype=accumulation_dtype,
++            skip_gate_proj=skip_gate_proj,
++            expert_output_norm_scale=expert_output_norm_scale,
++            expert_output_norm_eps=expert_output_norm_eps,
+         )
+ 
+     elif sharding_spec.implementation == MoECTEImplementation.shard_on_i_hybrid:
+diff --git a/src/nkilib_src/nkilib/core/moe/moe_cte/moe_cte_torch.py b/src/nkilib_src/nkilib/core/moe/moe_cte/moe_cte_torch.py
+index a3d6a20..233b9e6 100644
+--- a/src/nkilib_src/nkilib/core/moe/moe_cte/moe_cte_torch.py
++++ b/src/nkilib_src/nkilib/core/moe/moe_cte/moe_cte_torch.py
+@@ -61,6 +61,8 @@ def _moe_cte_torch_ref_impl(
+     down_bias_tp_rank: int | None = None,
+     accumulation_dtype=None,
+     skip_gate_proj: bool = False,
++    expert_output_norm_scale=None,
++    expert_output_norm_eps: float = 1e-12,
+ ) -> dict:
+     """
+     PyTorch reference implementation of blockwise MoE matrix multiplication.
+@@ -81,6 +83,11 @@ def _moe_cte_torch_ref_impl(
+         top_k: Number of top experts per token
+         down_bias_tp_degree: TP degree for down projection bias sharding
+         down_bias_tp_rank: TP rank for down projection bias sharding
++        skip_gate_proj: Up projection only. gate_up_proj_weight may then be the compact [E, H, 1, I_TP] or
++            [E, H, I_TP] layout, with a per-channel scale [E, 1, I_TP] or a per-tensor scale [E, 1, 1].
++        expert_output_norm_scale: Optional [E, H] per-expert RMSNorm scale applied to each block's down
++            projection output (after the down bias, before affinity scaling).
++        expert_output_norm_eps: Epsilon of the expert output RMSNorm.
+ 
+     Returns:
+         dict with 'output' and optionally 'gate_up_activations_T', 'down_activations'
+@@ -92,6 +99,24 @@ def _moe_cte_torch_ref_impl(
+     # informational here. Kept in the signature to mirror the kernel exactly.
+     _ = is_per_tensor
+ 
++    # Compact up-only layout (skip_gate_proj): pad to the [E, H, 2, I_TP] layout with an unread zero gate half
++    # (and a unit gate scale) so the rest of the reference is unchanged.
++    if gate_up_proj_weight.dim() == 3:
++        gate_up_proj_weight = gate_up_proj_weight.unsqueeze(2)
++    if gate_up_proj_weight.shape[2] == 1:
++        assert skip_gate_proj, "compact [E, H, 1, I_TP] gate_up_proj_weight requires skip_gate_proj=True"
++        gate_up_proj_weight = torch.cat(
++            [torch.zeros_like(gate_up_proj_weight.float()), gate_up_proj_weight.float()], dim=2
++        )
++        if gate_up_proj_scale is not None and gate_up_proj_scale.numel() > 0:
++            _gs = gate_up_proj_scale.float()
++            if _gs.dim() == 3 and _gs.shape[1] == 1 and _gs.shape[2] == 1:
++                # per-tensor [E, 1, 1] -> [E, 2, 1]
++                gate_up_proj_scale = torch.cat([torch.ones_like(_gs), _gs], dim=1)
++            else:
++                # per-channel [E, 1, I_TP] -> [E, 1, 2 * I_TP]
++                gate_up_proj_scale = torch.cat([torch.ones_like(_gs), _gs], dim=-1)
++
+     E = gate_up_proj_weight.shape[0]
+     H = hidden_states.shape[-1]
+     I_TP = gate_up_proj_weight.shape[-1]
+@@ -321,6 +346,12 @@ def _moe_cte_torch_ref_impl(
+         if do_checkpoint:
+             ckpt_down[b_idx] = down_act
+ 
++        # Per-expert output RMSNorm over H (the kernel normalizes the reduced block in the I/O dtype)
++        if expert_output_norm_scale is not None:
++            y = down_act.to(hidden_states.dtype).float()
++            inv_rms = torch.rsqrt(y.pow(2).mean(dim=-1, keepdim=True) + expert_output_norm_eps)
++            down_act = y * inv_rms * expert_output_norm_scale[expert_idx].float()
++
+         # Apply expert affinity scaling
+         if expert_affinities_scaling_mode == ExpertAffinityScaleMode.POST_SCALE and not expert_affinity_multiply_on_I:
+             scaled = down_act * local_affinities
+@@ -391,6 +422,8 @@ def moe_cte_torch_ref(
+     ep_rank=None,
+     accumulation_dtype=None,
+     skip_gate_proj: bool = False,
++    expert_output_norm_scale=None,
++    expert_output_norm_eps: float = 1e-12,
+ ) -> dict:
+     """
+     PyTorch reference for the unified moe_cte() entry point.
+@@ -550,4 +583,7 @@ def moe_cte_torch_ref(
+         checkpoint_activation=checkpoint_activation,
+         expert_affinity_multiply_on_I=expert_affinity_multiply_on_I,
+         top_k=top_k,
++        skip_gate_proj=skip_gate_proj,
++        expert_output_norm_scale=expert_output_norm_scale,
++        expert_output_norm_eps=expert_output_norm_eps,
+     )
+diff --git a/src/nkilib_src/nkilib/core/moe/moe_cte/moe_cte_utils.py b/src/nkilib_src/nkilib/core/moe/moe_cte/moe_cte_utils.py
+index 936d48f..747a599 100644
+--- a/src/nkilib_src/nkilib/core/moe/moe_cte/moe_cte_utils.py
++++ b/src/nkilib_src/nkilib/core/moe/moe_cte/moe_cte_utils.py
+@@ -189,6 +189,8 @@ class InputTensors(nl.NKIObject):
+     # Pre-reshaped tensors (populated at kernel entry point where direct params are available)
+     gate_up_proj_scale_flat: Any = None  # reshaped for block quant DMA
+     gate_up_proj_scale_E2I: Any = None  # reshaped for per-channel DMA
++    # Optional per-expert output RMSNorm scale [E, H] (shard_on_I only)
++    expert_output_norm_scale: Any = None
+ 
+ 
+ class Configs(nl.NKIObject):
+@@ -262,6 +264,12 @@ class Configs(nl.NKIObject):
+     quant_activation_mode: ActivationQuantMode = ActivationQuantMode.NONE
+     quant_is_per_tensor: bool = False
+     is_block_quant: bool = False
++    # Number of projection slots in gate_up_proj_weight dim 2 and in the gate/up scale (shard_on_I):
++    # 2 = padded [E, H, 2, I] (gate, up); 1 = compact up-only layout [E, H, 1, I] (skip_gate_proj only).
++    gate_up_n_slots: int = 2
++    # Per-expert output RMSNorm (shard_on_I only): enabled when InputTensors.expert_output_norm_scale is set
++    expert_output_norm: bool = False
++    expert_output_norm_eps: float = 1e-12
+ 
+ 
+ @deprecated(since="2.34", use_instead="nkilib.core.utils.kernel_helpers.div_ceil")
+diff --git a/src/nkilib_src/nkilib/core/moe/moe_tkg/all_expert_impl.py b/src/nkilib_src/nkilib/core/moe/moe_tkg/all_expert_impl.py
+index 8323a97..b83368f 100644
+--- a/src/nkilib_src/nkilib/core/moe/moe_tkg/all_expert_impl.py
++++ b/src/nkilib_src/nkilib/core/moe/moe_tkg/all_expert_impl.py
+@@ -74,6 +74,8 @@ _TILE_T_H_I_PRODUCT_LIMIT = 32 * 3072 * 1024
+ # Affinity broadcast via stream shuffle: the partition dim is split into groups of 32 partitions.
+ _SHUFFLE_GROUP_SIZE = 32
+ _NUM_SHUFFLE_GROUPS = 4
++# Per-partition fp32 element budget of the scratch tile used by the expert output RMSNorm (512 B per partition).
++_EXPERT_OUT_NORM_SCRATCH_ELEMS = 128
+ 
+ 
+ @dataclass
+@@ -810,8 +812,11 @@ def _select_expert_params(
+     expert_down_w = down_proj_weights.select(dim=0, index=expert_idx)
+ 
+     if len(expert_gate_w.shape) > 2:
+-        expert_gate_w = expert_gate_w.select(dim=1, index=GateUpDim.GATE.value)
+-        expert_up_w = expert_up_w.select(dim=1, index=GateUpDim.UP.value)
++        # Compact up-only layout (skip_gate_proj): [H, 1, I] per expert holds only the up projection in slot 0;
++        # the gate view is then unused.
++        is_compact_gate_up = len(expert_up_w.shape) == 3 and expert_up_w.shape[1] == 1
++        expert_gate_w = expert_gate_w.select(dim=1, index=0 if is_compact_gate_up else GateUpDim.GATE.value)
++        expert_up_w = expert_up_w.select(dim=1, index=0 if is_compact_gate_up else GateUpDim.UP.value)
+ 
+     expert_gate_b, expert_up_b, expert_down_b = None, None, None
+     if gate_proj_bias != None:
+@@ -1563,6 +1568,11 @@ def _compute_expert_mlp_tkg(
+         buffer=nl.sbuf,
+     )
+     nisa.tensor_copy(dst=gate_up_sb_casted, src=gate_up_sb)
++    apply_expert_output_norm = params.expert_params.expert_output_norm_scale != None
++    if apply_expert_output_norm:
++        # Scope the down projection's SBUF (weight tiles fill the remaining free space) so that the expert output
++        # RMSNorm below reuses it instead of adding to the peak stack usage.
++        sbm.open_scope(name="down_proj_before_expert_out_norm")
+     process_down_projection(
+         hidden=gate_up_sb_casted,
+         output=down_sb,
+@@ -1572,6 +1582,22 @@ def _compute_expert_mlp_tkg(
+         sbm=sbm,
+     )
+ 
++    # Optional per-expert RMSNorm of the down projection output (before affinity scaling)
++    if apply_expert_output_norm:
++        sbm.close_scope()
++        sbm.open_scope(name="expert_out_norm")
++        _apply_expert_output_rmsnorm(
++            down_sb=down_sb,
++            norm_scale=params.expert_params.expert_output_norm_scale,
++            norm_eps=params.expert_params.expert_output_norm_eps,
++            expert_idx=expert_idx,
++            dims=dims,
++            current_tile_T=current_tile_T,
++            allocator=allocator,
++            use_auto_alloc=use_auto_alloc,
++        )
++        sbm.close_scope()
++
+     # Apply affinity scaling to down_sb [H0, H1_shard, current_tile_T]
+     if params.expert_params.expert_affinities_scaling_mode == ExpertAffinityScaleMode.POST_SCALE:
+         for shard in range(dims.H1_shard):
+@@ -1598,6 +1624,127 @@ def _compute_expert_mlp_tkg(
+         )
+ 
+ 
++def _apply_expert_output_rmsnorm(
++    down_sb: nl.NkiTensor,
++    norm_scale: nl.NkiTensor,
++    norm_eps: float,
++    expert_idx: int,
++    dims: MLPTKGConstantsDimensionSizes,
++    current_tile_T: int,
++    allocator: Callable,
++    use_auto_alloc: bool,
++):
++    """
++    Apply a per-expert RMSNorm over H to one expert's down projection output, in place.
++
++    Computes, for every token t of this T-tile (all math in fp32, single rounding to down_sb.dtype):
++        down[t, h] = down[t, h] * rsqrt(sum_h(down[t, h]^2) / H + eps) * norm_scale[expert_idx, h]
++    where the sum runs over the FULL hidden size H, i.e. over both LNC shards.
++
++    Args:
++        down_sb (nl.NkiTensor): [H0, H1_shard, current_tile_T] down projection output in SBUF (modified in place).
++            Hidden index mapping (same as transpose_store): h = H1_offset * H0 + p * H1_shard + h1.
++        norm_scale (nl.NkiTensor): [E_L, H] per-expert RMSNorm scale in HBM.
++        norm_eps (float): RMSNorm epsilon.
++        expert_idx (int): Local expert index (row of norm_scale).
++        dims (MLPTKGConstantsDimensionSizes): Dimension sizes (H, H0, H1_shard, H1_offset, num_shards, shard_id).
++        current_tile_T (int): Number of tokens in this T-tile (<= 128).
++        allocator (Callable): SBUF allocator callable. The caller opens a scope whose space was freed by the
++            down projection, so these allocations (~0.7 KiB + 8 * T B per partition) do not raise the peak.
++        use_auto_alloc (bool): Whether auto allocation is enabled (controls the PSUM address).
++
++    Notes:
++        - Sum of squares: square + reduce over H1 (VectorE, chunked to bound the fp32 scratch), exchange the
++          [H0, T] partials with the other core via sendrecv when LNC=2, then reduce over the 128 partitions with an
++          all-ones [H0, H0] stationary matmul, which also broadcasts the total to every partition.
++    """
++    H0 = dims.H0
++    H1_shard = dims.H1_shard
++    T = current_tile_T
++    H_full = norm_scale.shape[1]
++    kernel_assert(T <= dims._pmax, f"Expert output RMSNorm requires T-tile <= {dims._pmax}, got {T}")
++    kernel_assert(dims.num_shards <= 2, f"Expert output RMSNorm supports at most 2 H shards, got {dims.num_shards}")
++
++    # Scale for this expert and core's H shard as [H0, H1_shard]: contiguous H_per_shard slice, partition-major
++    scale_sb = allocator((H0, H1_shard), dtype=norm_scale.dtype, name="expert_out_norm_scale_sb", buffer=nl.sbuf)
++    nisa.dma_copy(
++        dst=scale_sb,
++        src=norm_scale.ap(
++            pattern=[[H1_shard, H0], [1, H1_shard]],
++            offset=expert_idx * H_full + dims.H1_offset * H0,
++        ),
++    )
++
++    eps_sb = allocator((H0, 1), dtype=nl.float32, name="expert_out_norm_eps_sb", buffer=nl.sbuf)
++    nisa.memset(dst=eps_sb, value=norm_eps)
++    ones_sb = allocator((H0, H0), dtype=nl.float32, name="expert_out_norm_ones_sb", buffer=nl.sbuf)
++    nisa.memset(dst=ones_sb, value=1.0)
++
++    # fp32 scratch [H0, h1_chunk, T], reused for the squares and for the normalized values
++    h1_chunk = min(H1_shard, max(1, _EXPERT_OUT_NORM_SCRATCH_ELEMS // T))
++    scratch_sb = allocator((H0, h1_chunk, T), dtype=nl.float32, name="expert_out_norm_scratch_sb", buffer=nl.sbuf)
++
++    # ---- Per-partition partial sum of squares over this shard's H1: sumsq[p, t] ----
++    # sumsq_sb later holds inv_rms in place; aux_sb holds the per-chunk partial sums, then the remote sums.
++    sumsq_sb = allocator((H0, T), dtype=nl.float32, name="expert_out_norm_sumsq_sb", buffer=nl.sbuf)
++    aux_sb = None
++    if H1_shard > h1_chunk or dims.num_shards > 1:
++        aux_sb = allocator((H0, T), dtype=nl.float32, name="expert_out_norm_aux_sb", buffer=nl.sbuf)
++    for h1_tile in TiledRange(H1_shard, h1_chunk):
++        n_h1 = h1_tile.size
++        nisa.activation(
++            dst=scratch_sb[0:H0, 0:n_h1, 0:T],
++            op=nl.square,
++            data=down_sb[0:H0, nl.ds(h1_tile.start_offset, n_h1), 0:T],
++        )
++        # View the squares as [H0, T, n_h1] (h1 innermost) and reduce the innermost axis
++        reduce_dst = sumsq_sb if h1_tile.index == 0 else aux_sb
++        nisa.tensor_reduce(
++            dst=reduce_dst,
++            op=nl.add,
++            data=scratch_sb.ap(pattern=[[h1_chunk * T, H0], [1, T], [T, n_h1]], offset=0),
++            axis=2,
++        )
++        if h1_tile.index > 0:
++            nisa.tensor_tensor(dst=sumsq_sb, data1=sumsq_sb, data2=aux_sb, op=nl.add)
++
++    # ---- LNC=2: add the other core's partial sums (same partition/token layout) ----
++    if dims.num_shards > 1:
++        nisa.sendrecv(
++            src=sumsq_sb,
++            dst=aux_sb,
++            send_to_rank=(1 - dims.shard_id),
++            recv_from_rank=(1 - dims.shard_id),
++            pipe_id=0,
++        )
++        nisa.tensor_tensor(dst=sumsq_sb, data1=sumsq_sb, data2=aux_sb, op=nl.add)
++
++    # ---- Reduce over partitions and broadcast to all partitions: total[m, t] = sum_k sumsq[k, t] ----
++    total_psum = nl.ndarray((H0, T), dtype=nl.float32, buffer=nl.psum, address=None if use_auto_alloc else (0, 0))
++    nisa.nc_matmul(dst=total_psum, stationary=ones_sb, moving=sumsq_sb)
++
++    # inv_rms[p, t] = rsqrt(total / H + eps), written over sumsq_sb (no longer needed)
++    inv_rms_sb = sumsq_sb
++    nisa.activation(dst=inv_rms_sb, op=nl.rsqrt, data=total_psum, scale=1.0 / H_full, bias=eps_sb)
++
++    # ---- down = (down * inv_rms) * scale, fp32 intermediate in scratch ----
++    for h1_tile in TiledRange(H1_shard, h1_chunk):
++        n_h1 = h1_tile.size
++        h1_start = h1_tile.start_offset
++        nisa.tensor_tensor(
++            dst=scratch_sb[0:H0, 0:n_h1, 0:T],
++            data1=down_sb[0:H0, nl.ds(h1_start, n_h1), 0:T],
++            data2=inv_rms_sb.expand_dim(dim=1).broadcast(dim=1, size=n_h1),
++            op=nl.multiply,
++        )
++        nisa.tensor_tensor(
++            dst=down_sb[0:H0, nl.ds(h1_start, n_h1), 0:T],
++            data1=scratch_sb[0:H0, 0:n_h1, 0:T],
++            data2=scale_sb.slice(dim=1, start=h1_start, end=h1_start + n_h1).expand_dim(dim=2).broadcast(dim=2, size=T),
++            op=nl.multiply,
++        )
++
++
+ def _select_quant_scales(
+     quant_params: MLPQuantizationParameters,
+     gate_w_scale: nl.NkiTensor,
+@@ -1630,7 +1777,9 @@ def _select_quant_scales(
+ 
+     expert_up_w_scale = None
+     if up_w_scale != None:
+-        expert_up_w_scale = up_w_scale.select(dim=0, index=expert_idx).select(dim=0, index=GateUpDim.UP.value)
++        # Compact up-only layout (skip_gate_proj): [E_L, 1, I] / [E_L, 1, 1] holds only the up scale in slot 0
++        up_slot = 0 if (len(up_w_scale.shape) == 3 and up_w_scale.shape[1] == 1) else GateUpDim.UP.value
++        expert_up_w_scale = up_w_scale.select(dim=0, index=expert_idx).select(dim=0, index=up_slot)
+         expert_up_w_scale = reshape_scale_for_mlp(expert_up_w_scale)
+ 
+     expert_down_w_scale = None
+diff --git a/src/nkilib_src/nkilib/core/moe/moe_tkg/mlp_parameters.py b/src/nkilib_src/nkilib/core/moe/moe_tkg/mlp_parameters.py
+index fb26392..f457aaf 100644
+--- a/src/nkilib_src/nkilib/core/moe/moe_tkg/mlp_parameters.py
++++ b/src/nkilib_src/nkilib/core/moe/moe_tkg/mlp_parameters.py
+@@ -370,6 +370,10 @@ class MLPExpertParameters(nl.NKIObject):
+     is_all_expert_dynamic: bool = False
+     all_to_all_v_strategy: MoEAllToAllVStrategy = MoEAllToAllVStrategy.DISABLED
+     block_size: int | None = None
++    # Optional per-expert RMSNorm applied to each expert's down-projection output before affinity scaling.
++    # expert_output_norm_scale: [E_L, H] learned scale in HBM (static all-expert non-MX path only).
++    expert_output_norm_scale: nl.NkiTensor | None = None
++    expert_output_norm_eps: float = 1e-12
+ 
+ 
+ #
+diff --git a/src/nkilib_src/nkilib/core/moe/moe_tkg/mlp_tkg_gate_up_projection.py b/src/nkilib_src/nkilib/core/moe/moe_tkg/mlp_tkg_gate_up_projection.py
+index 20d7f07..2b8e454 100644
+--- a/src/nkilib_src/nkilib/core/moe/moe_tkg/mlp_tkg_gate_up_projection.py
++++ b/src/nkilib_src/nkilib/core/moe/moe_tkg/mlp_tkg_gate_up_projection.py
+@@ -20,7 +20,7 @@ import nki.language as nl
+ from ...utils.allocator import SbufManager, sizeinbytes
+ from ...utils.interleave_copy import interleave_copy
+ from ...utils.kernel_assert import kernel_assert
+-from ...utils.kernel_helpers import div_ceil, get_nl_act_fn_from_type, resolve_fp8_e4m3_dtype
++from ...utils.kernel_helpers import apply_activation, div_ceil, get_nl_act_fn_from_type, resolve_fp8_e4m3_dtype
+ from ...utils.tiled_range import TiledRange
+ from .mlp_parameters import (
+     MLPParameters,
+@@ -448,10 +448,10 @@ def _post_process_gate_up(
+             tensor=up_sb_view, lower_limit=params.up_clamp_lower_limit, upper_limit=params.up_clamp_upper_limit
+         )
+ 
+-        nisa.activation(
++        apply_activation(
+             dst=up_sb_view if params.use_tkg_gate_up_proj_column_tiling else output,
+-            op=get_nl_act_fn_from_type(params.activation_fn),
+             data=up_sb_view,
++            act_fn=params.activation_fn,
+             scale=1.0,
+         )
+     else:
+diff --git a/src/nkilib_src/nkilib/core/moe/moe_tkg/moe_tkg.py b/src/nkilib_src/nkilib/core/moe/moe_tkg/moe_tkg.py
+index 1d22b0e..e97010a 100644
+--- a/src/nkilib_src/nkilib/core/moe/moe_tkg/moe_tkg.py
++++ b/src/nkilib_src/nkilib/core/moe/moe_tkg/moe_tkg.py
+@@ -84,6 +84,9 @@ def moe_tkg(
+     output_layout: MoEBlockIOLayout = MoEBlockIOLayout.B_S_H,
+     output: nl.NkiTensor | None = None,
+     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
++    skip_gate_proj: bool = False,
++    expert_output_norm_scale: nl.NkiTensor | None = None,
++    expert_output_norm_eps: float = 1e-12,
+ ) -> nl.NkiTensor:
+     """
+     Mixture of Experts (MoE) MLP token generation kernel.
+@@ -146,6 +149,15 @@ def moe_tkg(
+         expert_affinities_scaling_mode (ExpertAffinityScaleMode): When to apply affinity scaling. Supported
+             values: NO_SCALE, POST_SCALE. (default: NO_SCALE)
+         activation_fn (ActFnType): Activation function type. (default: SiLU)
++        skip_gate_proj (bool): Non-gated expert MLP (up and down only, e.g. SquaredReLU). The gate weights are ignored.
++            For non-MX all-expert mode expert_gate_up_weights may then be the padded [E_L, H, 2, I] (gate half unread)
++            or the compact up-only [E_L, H, 1, I] / [E_L, H, I] layout, with expert_gate_up_weights_scale [E_L, 1, I]
++            (row) or [E_L, 1, 1] (static) for the compact layout. (default: False)
++        expert_output_norm_scale (nl.NkiTensor, optional): [E_L, H] in HBM (fp32), per-expert learned scale of an
++            RMSNorm applied to each expert's down-projection output before affinity scaling:
++            y_e * rsqrt(mean_h(y_e^2) + eps) * scale[e]. Only supported in the static all-expert non-MX path.
++            (default: None, no normalization)
++        expert_output_norm_eps (float): Epsilon of the expert output RMSNorm. (default: 1e-12)
+         output_dtype (nl.DType, optional): Output tensor data type. Defaults to None.
+             If None, uses hidden_input dtype when hidden_input is a ≥ 2 byte dtype or bf16 when hidden_input is quantized.
+         gate_clamp_upper_limit (float, optional): Upper bound value to clamp gate projection results.
+@@ -208,6 +220,8 @@ def moe_tkg(
+             up_proj_out = hidden_states @ up_weights
+             intermediate = act_gate_proj * up_proj_out
+             expert_out = intermediate @ down_weights
++            if expert_output_norm_scale is given:
++                expert_out = expert_out * rsqrt(mean_H(expert_out^2) + eps) * expert_output_norm_scale[e]
+             if expert_affinities_scaling_mode == POST_SCALE:
+                 expert_out *= affinity
+             output += expert_out
+@@ -222,6 +236,23 @@ def moe_tkg(
+         expert_down_input_scale=expert_down_input_scale,
+     )
+ 
++    # Compact up-only gate/up layout (skip_gate_proj, non-MX): [E_L, H, I] is viewed as [E_L, H, 1, I]
++    if not is_mx_kernel and len(expert_gate_up_weights.shape) == 3:
++        kernel_assert(
++            skip_gate_proj,
++            f"{_MOE_TKG_ERROR_PREFIX} 3D expert_gate_up_weights {expert_gate_up_weights.shape} (compact up-only "
++            f"layout) requires skip_gate_proj=True",
++        )
++        expert_gate_up_weights = expert_gate_up_weights.reshape(
++            (expert_gate_up_weights.shape[0], expert_gate_up_weights.shape[1], 1, expert_gate_up_weights.shape[2])
++        )
++    if not is_mx_kernel and len(expert_gate_up_weights.shape) == 4 and expert_gate_up_weights.shape[2] == 1:
++        kernel_assert(
++            skip_gate_proj and is_all_expert,
++            f"{_MOE_TKG_ERROR_PREFIX} compact [E_L, H, 1, I] expert_gate_up_weights requires skip_gate_proj=True "
++            f"and is_all_expert=True",
++        )
++
+     # For all-expert mode with affinity scaling and without A2A-v, mask expert affinities based on rank_id
+     if (
+         is_all_expert
+@@ -260,6 +291,8 @@ def moe_tkg(
+         is_all_expert_dynamic=is_all_expert_dynamic,
+         all_to_all_v_strategy=all_to_all_v_strategy,
+         block_size=block_size,
++        expert_output_norm_scale=expert_output_norm_scale,
++        expert_output_norm_eps=expert_output_norm_eps,
+     )
+ 
+     # Default output_dtype to hidden_input.dtype when hidden_input is not quantized, and bf16 when hidden_input is quantized.
+@@ -285,6 +318,7 @@ def moe_tkg(
+         up_proj_weights_tensor=expert_gate_up_weights,
+         down_proj_weights_tensor=expert_down_weights,
+         activation_fn=activation_fn,
++        skip_gate_proj=skip_gate_proj,
+         normalization_type=NormType.NO_NORM,
+         gate_proj_bias_tensor=expert_gate_up_bias,
+         up_proj_bias_tensor=expert_gate_up_bias,
+@@ -332,6 +366,16 @@ def moe_tkg(
+         output_dtype=output_dtype,
+     )
+ 
++    if expert_output_norm_scale != None:
++        _validate_expert_output_norm_inputs(
++            expert_output_norm_scale=expert_output_norm_scale,
++            is_all_expert=is_all_expert,
++            is_all_expert_dynamic=is_all_expert_dynamic,
++            is_mx_kernel=is_mx_kernel,
++            E_L=expert_gate_up_weights.shape[0],
++            H=H,
++        )
++
+     # The selective MX path indexes expert_index as [T, K] with row stride K (K = shape[-1])
+     if is_mx_kernel and not is_all_expert:
+         kernel_assert(
+@@ -426,6 +470,51 @@ def _extract_quantization_type(
+     return quant_type, is_mx_kernel
+ 
+ 
++def _validate_expert_output_norm_inputs(
++    expert_output_norm_scale: nl.NkiTensor,
++    is_all_expert: bool,
++    is_all_expert_dynamic: bool,
++    is_mx_kernel: bool,
++    E_L: int,
++    H: int,
++) -> None:
++    """
++    Validate the per-expert output RMSNorm inputs (only called when expert_output_norm_scale is given).
++
++    Args:
++        expert_output_norm_scale (nl.NkiTensor): [E_L, H] per-expert RMSNorm scale.
++        is_all_expert (bool): Whether using all-expert mode.
++        is_all_expert_dynamic (bool): Whether all-expert mode uses dynamic control flow.
++        is_mx_kernel (bool): Whether using MX quantization.
++        E_L (int): Number of local experts.
++        H (int): Hidden dimension.
++
++    Returns:
++        None
++    """
++    kernel_assert(
++        is_all_expert,
++        f"{_MOE_TKG_ERROR_PREFIX} expert_output_norm_scale is only supported in all-expert mode (is_all_expert=True)",
++    )
++    kernel_assert(
++        not is_all_expert_dynamic,
++        f"{_MOE_TKG_ERROR_PREFIX} expert_output_norm_scale is not supported with is_all_expert_dynamic=True",
++    )
++    kernel_assert(
++        not is_mx_kernel,
++        f"{_MOE_TKG_ERROR_PREFIX} expert_output_norm_scale is not supported with MX weights",
++    )
++    kernel_assert(
++        expert_output_norm_scale.buffer != nl.sbuf,
++        f"{_MOE_TKG_ERROR_PREFIX} expert_output_norm_scale must be in HBM",
++    )
++    kernel_assert(
++        tuple(expert_output_norm_scale.shape) == (E_L, H),
++        f"{_MOE_TKG_ERROR_PREFIX} expert_output_norm_scale must have shape [E_L, H]=[{E_L}, {H}], "
++        f"got {expert_output_norm_scale.shape}",
++    )
++
++
+ def _validate_moe_tkg_inputs(
+     T: int,
+     is_all_expert: bool,
+diff --git a/test/integration/nkilib/core/moe/moe_cte/test_moe_cte.py b/test/integration/nkilib/core/moe/moe_cte/test_moe_cte.py
+index d61cb38..e556318 100644
+--- a/test/integration/nkilib/core/moe/moe_cte/test_moe_cte.py
++++ b/test/integration/nkilib/core/moe/moe_cte/test_moe_cte.py
+@@ -830,3 +830,173 @@ class TestMoeBwmmSkipGateProj:
+             rtol=2e-2,
+             atol=1e-5,
+         )
++
++
++# act_fn, scaling_mode, tokens, hidden, intermediate, expert, block_size, top_k, quantize, compact_gate_up, norm
++SKIP_GATE_PROJ_COMPACT_NORM_PARAMS = [
++    pytest.param(
++        ActFnType.SquaredReLU,
++        ExpertAffinityScaleMode.POST_SCALE,
++        512,
++        1024,
++        512,
++        2,
++        256,
++        2,
++        None,
++        True,
++        False,
++        id="compact-SquaredReLU-POST_SCALE-small",
++    ),
++    pytest.param(
++        ActFnType.SquaredReLU,
++        ExpertAffinityScaleMode.POST_SCALE,
++        512,
++        1024,
++        512,
++        2,
++        256,
++        2,
++        None,
++        False,
++        True,
++        id="padded-norm-SquaredReLU-POST_SCALE-small",
++    ),
++    pytest.param(
++        ActFnType.SquaredReLU,
++        ExpertAffinityScaleMode.POST_SCALE,
++        512,
++        1024,
++        512,
++        2,
++        256,
++        2,
++        None,
++        True,
++        True,
++        id="compact-norm-SquaredReLU-POST_SCALE-small",
++    ),
++    pytest.param(
++        ActFnType.SquaredReLU,
++        ExpertAffinityScaleMode.NO_SCALE,
++        512,
++        1024,
++        512,
++        2,
++        256,
++        1,
++        None,
++        True,
++        True,
++        id="compact-norm-SquaredReLU-NO_SCALE-k1-small",
++    ),
++    pytest.param(
++        ActFnType.SquaredReLU,
++        ExpertAffinityScaleMode.POST_SCALE,
++        1024,
++        8192,
++        4096,
++        4,
++        256,
++        2,
++        None,
++        True,
++        True,
++        id="compact-norm-SquaredReLU-POST_SCALE-H8192-I4096-E4-bf16",
++    ),
++    pytest.param(
++        ActFnType.SquaredReLU,
++        ExpertAffinityScaleMode.POST_SCALE,
++        1024,
++        8192,
++        4096,
++        4,
++        256,
++        2,
++        nl.float8_e4m3,
++        True,
++        True,
++        id="compact-norm-SquaredReLU-POST_SCALE-H8192-I4096-E4-fp8-row",
++    ),
++]
++
++
++class TestMoeBwmmSkipGateProjCompactNorm:
++    """skip_gate_proj with the compact up-only [E, H, 1, I] layout and/or per-expert output RMSNorm, shard-on-I."""
++
++    @pytest.mark.parametrize(
++        "act_fn, scaling_mode, tokens, hidden, intermediate, expert, block_size, top_k, quantize, compact_gate_up, norm",
++        SKIP_GATE_PROJ_COMPACT_NORM_PARAMS,
++    )
++    def test_bwmm_shard_I_skip_gate_proj_compact_norm(
++        self,
++        test_manager: Orchestrator,
++        collector: IMetricsCollector,
++        act_fn: ActFnType,
++        scaling_mode: ExpertAffinityScaleMode,
++        tokens: int,
++        hidden: int,
++        intermediate: int,
++        expert: int,
++        block_size: int,
++        top_k: int,
++        quantize,
++        compact_gate_up: bool,
++        norm: bool,
++        platform_target: Platforms,
++    ):
++        def input_generator(test_config):
++            return generate_moe_cte_inputs(
++                bwmm_func_enum=BWMMFunc.SHARD_ON_INTERMEDIATE,
++                tokens=tokens,
++                hidden=hidden,
++                intermediate=intermediate,
++                expert=expert,
++                block_size=block_size,
++                top_k=top_k,
++                dtype=nl.bfloat16,
++                skip=0,
++                bias=False,
++                training=False,
++                quantize=quantize,
++                activation_function=act_fn,
++                expert_affinities_scaling_mode=scaling_mode,
++                # The output norm is scale invariant, so the affinity must be applied after it (on H, not I).
++                expert_affinity_multiply_on_I=False,
++                skip_gate_proj=True,
++                compact_gate_up=compact_gate_up,
++                expert_output_norm=norm,
++            )
++
++        def output_tensors(kernel_input):
++            return moe_cte_output_tensors(
++                kernel_input=kernel_input,
++                tokens=tokens,
++                hidden=hidden,
++                intermediate=intermediate,
++                expert=expert,
++                block_size=block_size,
++                top_k=top_k,
++                dtype=nl.bfloat16,
++                bwmm_func_enum=BWMMFunc.SHARD_ON_INTERMEDIATE,
++                training=False,
++                expert_affinity_multiply_on_I=False,
++                lnc_degree=2,
++            )
++
++        framework = UnitTestFramework(
++            test_manager=test_manager,
++            kernel_entry=moe_cte_kernel_wrapper,
++            torch_ref=torch_ref_wrapper(moe_cte_torch_wrapper),
++            kernel_input_generator=input_generator,
++            output_tensor_descriptor=output_tensors,
++            check_unused_params=True,
++            collector=collector,
++        )
++        framework.run_test(
++            test_config=None,
++            compiler_args=CompilerArgs(logical_nc_config=2, platform_target=platform_target),
++            rtol=2e-2,
++            # Normalized outputs are O(1); a small absolute floor absorbs bf16 rounding near zero.
++            atol=1e-2 if norm else 1e-5,
++        )
+diff --git a/test/integration/nkilib/core/moe/moe_cte/test_moe_cte_common.py b/test/integration/nkilib/core/moe/moe_cte/test_moe_cte_common.py
+index 111f996..82b8c46 100644
+--- a/test/integration/nkilib/core/moe/moe_cte/test_moe_cte_common.py
++++ b/test/integration/nkilib/core/moe/moe_cte/test_moe_cte_common.py
+@@ -544,6 +544,8 @@ def moe_cte_kernel_wrapper(
+     non_overlapping_shards=False,
+     accumulation_dtype=None,
+     skip_gate_proj: bool = False,
++    expert_output_norm_scale=None,
++    expert_output_norm_eps: float = 1e-12,
+ ):
+     """Wrapper that dispatches to the correct kernel based on bwmm_func."""
+     # lnc_degree and top_k are test-framework parameters not forwarded to kernels
+@@ -670,6 +672,8 @@ def moe_cte_kernel_wrapper(
+             expert_affinity_multiply_on_I=expert_affinity_multiply_on_I,
+             accumulation_dtype=accumulation_dtype,
+             skip_gate_proj=skip_gate_proj,
++            expert_output_norm_scale=expert_output_norm_scale,
++            expert_output_norm_eps=expert_output_norm_eps,
+         )
+     elif bwmm_func == BWMMFunc.SHARD_ON_INTERMEDIATE_HW:
+         return blockwise_mm_baseline_shard_intermediate_hybrid(
+@@ -768,6 +772,8 @@ def moe_cte_torch_wrapper(
+     non_overlapping_shards: bool = False,
+     accumulation_dtype=None,
+     skip_gate_proj: bool = False,
++    expert_output_norm_scale=None,
++    expert_output_norm_eps: float = 1e-12,
+ ) -> dict:
+     """Torch reference wrapper matching moe_cte_kernel_wrapper signature."""
+     _ = accumulation_dtype
+@@ -810,6 +816,8 @@ def moe_cte_torch_wrapper(
+         down_activations=down_activations,
+         top_k=top_k,
+         skip_gate_proj=skip_gate_proj,
++        expert_output_norm_scale=expert_output_norm_scale,
++        expert_output_norm_eps=expert_output_norm_eps,
+     )
+ 
+ 
+@@ -841,8 +849,16 @@ def generate_moe_cte_inputs(
+     is_per_tensor: bool = False,
+     accumulation_dtype=None,
+     skip_gate_proj: bool = False,
++    compact_gate_up: bool = False,
++    expert_output_norm: bool = False,
++    expert_output_norm_eps: float = 1e-12,
+ ):
+-    """Generate inputs dict compatible with UnitTestFramework (keys match wrapper signature)."""
++    """Generate inputs dict compatible with UnitTestFramework (keys match wrapper signature).
++
++    compact_gate_up (skip_gate_proj only): pass the up-only [E, H, 1, I] weight and [E, 1, I] scale instead of the
++    padded [E, H, 2, I] / [E, 1, 2I] layout. expert_output_norm: add a random [E, H] fp32 per-expert output RMSNorm
++    scale (shard_on_I only).
++    """
+     _, is_nkijit, is_dynamic = bwmm_func_enum.get_bwmm_func()
+     is_block_parallel = bwmm_func_enum in (
+         BWMMFunc.SHARD_ON_BLOCK,
+@@ -949,6 +965,24 @@ def generate_moe_cte_inputs(
+     if skip_gate_proj:
+         inputs["skip_gate_proj"] = True
+ 
++    if compact_gate_up:
++        assert skip_gate_proj and not is_block_quant, "compact gate/up layout requires skip_gate_proj, no block quant"
++        # Keep only the up slot: [E, H, 2, I] -> [E, H, 1, I]
++        inputs["gate_up_proj_weight"] = np.ascontiguousarray(inputs["gate_up_proj_weight"][:, :, 1:2, :])
++        if "gate_up_proj_scale" in inputs and inputs["gate_up_proj_scale"] is not None:
++            gup_scale = inputs["gate_up_proj_scale"]
++            if is_per_tensor:
++                # [E, 2, 1] -> [E, 1, 1]
++                inputs["gate_up_proj_scale"] = np.ascontiguousarray(gup_scale[:, 1:2, :])
++            else:
++                # [E, 1, 2I] -> [E, 1, I]
++                inputs["gate_up_proj_scale"] = np.ascontiguousarray(gup_scale[:, :, intermediate:])
++
++    if expert_output_norm:
++        assert bwmm_func_enum == BWMMFunc.SHARD_ON_INTERMEDIATE, "expert output norm is shard_on_I only"
++        inputs["expert_output_norm_scale"] = np.random.uniform(0.5, 1.5, size=(expert, hidden)).astype(np.float32)
++        inputs["expert_output_norm_eps"] = expert_output_norm_eps
++
+     if block_sharding_strategy is not None:
+         if block_sharding_strategy == "HI_LO_NO":
+             inputs["block_sharding_strategy"] = BlockShardStrategy.HI_LO
+diff --git a/test/integration/nkilib/core/moe/moe_tkg/test_moe_tkg_relu2.py b/test/integration/nkilib/core/moe/moe_tkg/test_moe_tkg_relu2.py
+new file mode 100644
+index 0000000..ef47019
+--- /dev/null
++++ b/test/integration/nkilib/core/moe/moe_tkg/test_moe_tkg_relu2.py
+@@ -0,0 +1,71 @@
++"""Hardware test: non-gated SquaredReLU decode (moe_tkg with skip_gate_proj=True) at Ergo per-rank shapes."""
++import pytest
++import nki.language as nl
++import torch
++
++from test.integration.nkilib.core.moe.moe_tkg import test_moe_tkg as base
++from test.integration.nkilib.core.moe.moe_tkg.test_moe_tkg_utils import build_moe_tkg as _orig_build
++from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode
++from nkilib.core.utils.common_types import QuantizationType
++from test.utils.unit_test_framework import torch_ref_wrapper
++
++
++def _build_skip_gate(**kw):
++    ki = _orig_build(**kw)
++    ki["skip_gate_proj"] = True
++    return ki
++
++
++def _relu2_ref(hidden_input, expert_gate_up_weights, expert_down_weights, **kw):
++    # all-expert, NO_SCALE: out = sum_e relu(h @ up_e)^2 @ down_e   (gate slot of the weights is ignored)
++    h = hidden_input.float()
++    up = expert_gate_up_weights[:, :, 1, :].float()  # [E, H, I]
++    down = expert_down_weights.float()  # [E, I, H]
++    out = torch.zeros(h.shape[0], down.shape[-1], dtype=torch.float32)
++    for e in range(up.shape[0]):
++        a = torch.relu(h @ up[e]).square()
++        out += a @ down[e]
++    return {"out": out.to(kw["output_dtype"] if isinstance(kw.get("output_dtype"), torch.dtype) else hidden_input.dtype)}
++
++
++import inspect
++from nkilib.core.moe import moe_tkg as _kernel
++
++
++def _relu2_ref_kw(**kw):
++    return _relu2_ref(**kw)
++
++
++_relu2_ref_kw.__signature__ = inspect.signature(_kernel)
++_ref = torch_ref_wrapper(_relu2_ref_kw)
++
++
++@pytest.mark.parametrize(
++    "tokens, hidden, intermediate, expert",
++    [
++        (4, 3072, 512, 2),     # sanity
++        (4, 8192, 4096, 4),    # Ergo per-rank shape (EP64: 4 experts/rank), small batch
++        (32, 8192, 4096, 4),
++    ],
++    ids=lambda v: str(v),
++)
++def test_moe_tkg_relu2_nongated(test_manager, tokens, hidden, intermediate, expert, monkeypatch):
++    monkeypatch.setattr(base, "build_moe_tkg", _build_skip_gate)
++    base._run_moe_tkg_test(
++        test_manager=test_manager,
++        vnc=2,
++        tokens=tokens,
++        hidden=hidden,
++        intermediate=intermediate,
++        expert=expert,
++        top_k=None,
++        act_fn=ActFnType.SquaredReLU,
++        scale_mode=ExpertAffinityScaleMode.NO_SCALE,
++        all_expert=True,
++        clamp=False,
++        bias=False,
++        q_dtype=None,
++        q_type=QuantizationType.NONE,
++        dtype=nl.bfloat16,
++        torch_ref=_ref,
++    )
+diff --git a/test/integration/nkilib/core/moe/moe_tkg/test_moe_tkg_relu2_fp8.py b/test/integration/nkilib/core/moe/moe_tkg/test_moe_tkg_relu2_fp8.py
+new file mode 100644
+index 0000000..9755f78
+--- /dev/null
++++ b/test/integration/nkilib/core/moe/moe_tkg/test_moe_tkg_relu2_fp8.py
+@@ -0,0 +1,86 @@
++"""Hardware test: non-gated SquaredReLU decode (moe_tkg with skip_gate_proj=True) at Ergo per-rank shapes."""
++import pytest
++import nki.language as nl
++import torch
++
++from test.integration.nkilib.core.moe.moe_tkg import test_moe_tkg as base
++from test.integration.nkilib.core.moe.moe_tkg.test_moe_tkg_utils import build_moe_tkg as _orig_build
++from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode
++from nkilib.core.utils.common_types import QuantizationType
++from test.utils.unit_test_framework import torch_ref_wrapper
++
++
++import numpy as np
++
++
++def _build_skip_gate(**kw):
++    ki = _orig_build(**kw)
++    ki["skip_gate_proj"] = True
++    E, H = ki["expert_down_weights"].shape[0], ki["expert_down_weights"].shape[-1]
++    rng = np.random.default_rng(123)
++    # non-constant per-expert, per-hidden-index scale so a wrong H mapping is detected
++    w = (0.5 + (np.arange(H)[None, :] % 97) / 97.0 + rng.random((E, 1))).astype(np.float32)
++    ki["expert_output_norm_scale"] = w
++    ki["expert_output_norm_eps"] = 1e-12
++    return ki
++
++
++def _relu2_ref(hidden_input, expert_gate_up_weights, expert_down_weights, expert_output_norm_scale=None, expert_output_norm_eps=1e-12, expert_gate_up_weights_scale=None, expert_down_weights_scale=None, **kw):
++    # all-expert, NO_SCALE: out = sum_e relu(h @ up_e)^2 @ down_e   (gate slot of the weights is ignored)
++    h = hidden_input.float()
++    up = expert_gate_up_weights[:, :, 1, :].float()  # [E, H, I]
++    down = expert_down_weights.float()  # [E, I, H]
++    if expert_gate_up_weights_scale is not None:   # ROW quant: per-output-channel scales
++        up = up * expert_gate_up_weights_scale[:, 1, :].float()[:, None, :]
++        down = down * expert_down_weights_scale.float()[:, None, :]
++    out = torch.zeros(h.shape[0], down.shape[-1], dtype=torch.float32)
++    for e in range(up.shape[0]):
++        a = torch.relu(h @ up[e]).square()
++        y = (a @ down[e]).to(hidden_input.dtype).float()   # kernel rounds y_e to io dtype before the norm
++        if expert_output_norm_scale is not None:
++            w = expert_output_norm_scale[e].float()
++            y = y / torch.sqrt(y.square().mean(-1, keepdim=True) + expert_output_norm_eps) * w
++        out += y
++    return {"out": out.to(kw["output_dtype"] if isinstance(kw.get("output_dtype"), torch.dtype) else hidden_input.dtype)}
++
++
++import inspect
++from nkilib.core.moe import moe_tkg as _kernel
++
++
++def _relu2_ref_kw(**kw):
++    return _relu2_ref(**kw)
++
++
++_relu2_ref_kw.__signature__ = inspect.signature(_kernel)
++_ref = torch_ref_wrapper(_relu2_ref_kw, input_dtype_converter=base._fp8_input_dtype_converter)
++
++
++@pytest.mark.parametrize(
++    "tokens, hidden, intermediate, expert",
++    [
++        (4, 3072, 512, 2),     # sanity
++        (32, 8192, 4096, 4),   # Ergo per-rank shape (EP64: 4 experts/rank)
++    ],
++    ids=lambda v: str(v),
++)
++def test_moe_tkg_relu2_fp8row_norm(test_manager, tokens, hidden, intermediate, expert, monkeypatch):
++    monkeypatch.setattr(base, "build_moe_tkg", _build_skip_gate)
++    base._run_moe_tkg_test(
++        test_manager=test_manager,
++        vnc=2,
++        tokens=tokens,
++        hidden=hidden,
++        intermediate=intermediate,
++        expert=expert,
++        top_k=None,
++        act_fn=ActFnType.SquaredReLU,
++        scale_mode=ExpertAffinityScaleMode.NO_SCALE,
++        all_expert=True,
++        clamp=False,
++        bias=False,
++        q_dtype=nl.float8_e4m3,
++        q_type=QuantizationType.ROW,
++        dtype=nl.bfloat16,
++        torch_ref=_ref,
++    )
+diff --git a/test/integration/nkilib/core/moe/moe_tkg/test_moe_tkg_relu2_fp8_compact.py b/test/integration/nkilib/core/moe/moe_tkg/test_moe_tkg_relu2_fp8_compact.py
+new file mode 100644
+index 0000000..269efe6
+--- /dev/null
++++ b/test/integration/nkilib/core/moe/moe_tkg/test_moe_tkg_relu2_fp8_compact.py
+@@ -0,0 +1,193 @@
++# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License").
++# You may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""moe_tkg all-expert, non-gated ReLU^2 (skip_gate_proj), FP8 ROW, compact up-only weight layout, with and
++without the per-expert output RMSNorm.
++
++Accepted compact layouts (non-MX all-expert only):
++    expert_gate_up_weights:       [E_L, H, I] or [E_L, H, 1, I] (fp8), holding only the up projection
++    expert_gate_up_weights_scale: [E_L, 1, I] (fp32, ROW). A 2D [E_L, I] scale is NOT accepted.
++The padded [E_L, H, 2, I] / [E_L, 2, I] layout (gate half unread) stays supported and is covered as a control.
++"""
++
++import inspect
++
++import nki.language as nl
++import numpy as np
++import pytest
++import torch
++from nkilib.core.moe import moe_tkg
++from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode
++
++from test.integration.nkilib.core.moe.moe_tkg.test_moe_tkg_utils import get_expert_affinity_dtype
++from test.utils.common_dataclasses import TKG_INFERENCE_ARGS, CompilerArgs, Platforms
++from test.utils.test_orchestrator import Orchestrator
++from test.utils.unit_test_framework import UnitTestFramework, torch_ref_wrapper
++
++_FP8_DTYPE = nl.float8_e4m3
++_NORM_EPS = 1e-12
++
++
++def _build_relu2_fp8_compact_inputs(
++    tokens: int,
++    hidden: int,
++    intermediate: int,
++    expert: int,
++    layout: str,
++    norm: bool,
++    scaling_mode: ExpertAffinityScaleMode,
++) -> dict:
++    """Build moe_tkg kernel inputs for the all-expert ReLU^2 FP8 ROW path.
++
++    Values are scaled so every stage stays O(1): hidden ~ N(0, 1); fp8 weights ~ N(0, 1);
++    ROW scales ~ U(0.5, 1.5) / sqrt(contraction dim).
++
++    Args:
++        layout: "compact3d" ([E, H, I] + [E, 1, I]), "compact4d" ([E, H, 1, I] + [E, 1, I]),
++            or "padded" ([E, H, 2, I] + [E, 2, I], gate half random and unread).
++        norm: Add expert_output_norm_scale [E, H] fp32 ~ U(0.5, 1.5).
++    """
++    rng = np.random.default_rng(0)
++    up_w = rng.standard_normal((expert, hidden, intermediate), dtype=np.float32)
++    up_s = (rng.uniform(0.5, 1.5, size=(expert, 1, intermediate)) / np.sqrt(hidden)).astype(np.float32)
++    down_w = rng.standard_normal((expert, intermediate, hidden), dtype=np.float32).astype(_FP8_DTYPE)
++    down_s = (rng.uniform(0.5, 1.5, size=(expert, hidden)) / np.sqrt(intermediate)).astype(np.float32)
++
++    if layout == "compact3d":
++        gate_up_w, gate_up_s = up_w.astype(_FP8_DTYPE), up_s
++    elif layout == "compact4d":
++        gate_up_w, gate_up_s = up_w[:, :, None, :].astype(_FP8_DTYPE), up_s
++    elif layout == "padded":
++        gate_w = rng.standard_normal((expert, hidden, intermediate), dtype=np.float32)
++        gate_up_w = np.stack([gate_w, up_w], axis=2).astype(_FP8_DTYPE)
++        gate_up_s = np.concatenate([np.ones_like(up_s), up_s], axis=1)
++    else:
++        raise ValueError(f"unknown layout {layout}")
++    del up_w
++
++    hidden_input = rng.standard_normal((tokens, hidden), dtype=np.float32).astype(nl.bfloat16)
++    # All-expert, all experts local (rank 0): every token is routed to all E_L experts.
++    expert_index = np.tile(np.arange(expert, dtype=np.int32), (tokens, 1))
++    affinities = rng.random((tokens, expert)).astype(np.float32)
++    affinities = (affinities / affinities.sum(axis=1, keepdims=True)).astype(get_expert_affinity_dtype(True))
++
++    kernel_input = {
++        "hidden_input": hidden_input,
++        "expert_gate_up_weights": gate_up_w,
++        "expert_down_weights": down_w,
++        "expert_affinities": affinities,
++        "expert_index": expert_index,
++        "is_all_expert": True,
++        "rank_id": np.zeros((1, 1), dtype=np.uint32) if scaling_mode != ExpertAffinityScaleMode.NO_SCALE else None,
++        "expert_gate_up_weights_scale": gate_up_s,
++        "expert_down_weights_scale": down_s,
++        "expert_affinities_scaling_mode": scaling_mode,
++        "activation_fn": ActFnType.SquaredReLU,
++        "skip_gate_proj": True,
++        "output_dtype": nl.bfloat16,
++    }
++    if norm:
++        kernel_input["expert_output_norm_scale"] = rng.uniform(0.5, 1.5, size=(expert, hidden)).astype(np.float32)
++        kernel_input["expert_output_norm_eps"] = _NORM_EPS
++    return kernel_input
++
++
++def _relu2_fp8_compact_torch_ref(**kwargs) -> dict:
++    """CPU reference: out = sum_e aff[:, e] * rmsnorm_e(relu(x @ (Wu_e * su_e))^2 @ (Wd_e * sd_e)).
++
++    Weights arrive as fp32 (torch_ref_wrapper upcasts fp8/bf16). The up slot is the last one of the
++    gate/up axis in every accepted layout (index 1 padded, index 0 compact).
++    """
++    x = kwargs["hidden_input"].float()
++    up_w = kwargs["expert_gate_up_weights"].float()
++    if up_w.dim() == 4:
++        up_w = up_w[:, :, -1, :]
++    up_s = kwargs["expert_gate_up_weights_scale"].float()[:, -1, :]
++    down_w = kwargs["expert_down_weights"].float()
++    down_s = kwargs["expert_down_weights_scale"].float()
++    aff = kwargs["expert_affinities"].float()
++    norm_scale = kwargs.get("expert_output_norm_scale")
++    norm_eps = kwargs.get("expert_output_norm_eps", _NORM_EPS)
++    post_scale = kwargs.get("expert_affinities_scaling_mode") == ExpertAffinityScaleMode.POST_SCALE
++
++    out = torch.zeros(x.shape[0], down_w.shape[-1], dtype=torch.float32)
++    for e in range(up_w.shape[0]):
++        up = x @ (up_w[e] * up_s[e][None, :])
++        act = torch.relu(up) ** 2
++        y = act @ (down_w[e] * down_s[e][None, :])
++        if norm_scale is not None:
++            y = y * torch.rsqrt(y.pow(2).mean(dim=-1, keepdim=True) + norm_eps) * norm_scale[e].float()[None, :]
++        if post_scale:
++            y = y * aff[:, e : e + 1]
++        out = out + y
++    return {"out": out.to(torch.bfloat16)}
++
++
++# The framework requires the torch ref to expose exactly the kernel's parameters.
++_relu2_fp8_compact_torch_ref.__signature__ = inspect.signature(moe_tkg)
++_relu2_fp8_compact_ref = torch_ref_wrapper(_relu2_fp8_compact_torch_ref)
++
++
++# tokens, hidden, intermediate, expert, layout, norm, scaling_mode
++# fmt: off
++RELU2_FP8_COMPACT_PARAMS = [
++    # Small sanity shapes
++    pytest.param(4,  1024, 512,  2, "compact4d", False, ExpertAffinityScaleMode.POST_SCALE, id="T4-H1024-I512-E2-compact4d"),
++    pytest.param(4,  1024, 512,  2, "compact3d", True,  ExpertAffinityScaleMode.POST_SCALE, id="T4-H1024-I512-E2-compact3d-norm"),
++    pytest.param(4,  1024, 512,  2, "compact4d", True,  ExpertAffinityScaleMode.POST_SCALE, id="T4-H1024-I512-E2-compact4d-norm"),
++    pytest.param(4,  1024, 512,  2, "padded",    True,  ExpertAffinityScaleMode.POST_SCALE, id="T4-H1024-I512-E2-padded-norm"),
++    # Ergo-like shapes
++    pytest.param(4,  8192, 4096, 4, "compact3d", True,  ExpertAffinityScaleMode.POST_SCALE, id="T4-H8192-I4096-E4-compact3d-norm"),
++    pytest.param(32, 8192, 4096, 4, "compact3d", True,  ExpertAffinityScaleMode.POST_SCALE, id="T32-H8192-I4096-E4-compact3d-norm"),
++    pytest.param(64, 8192, 4096, 4, "compact3d", True,  ExpertAffinityScaleMode.POST_SCALE, id="T64-H8192-I4096-E4-compact3d-norm"),
++    pytest.param(32, 8192, 4096, 4, "compact4d", False, ExpertAffinityScaleMode.POST_SCALE, id="T32-H8192-I4096-E4-compact4d"),
++]
++# fmt: on
++
++
++class TestMoeTkgReLU2Fp8Compact:
++    """All-expert moe_tkg: skip_gate_proj ReLU^2, FP8 ROW, compact up-only layout, per-expert output RMSNorm."""
++
++    @pytest.mark.parametrize(
++        "tokens, hidden, intermediate, expert, layout, norm, scaling_mode",
++        RELU2_FP8_COMPACT_PARAMS,
++    )
++    def test_moe_tkg_relu2_fp8_compact(
++        self,
++        test_manager: Orchestrator,
++        tokens: int,
++        hidden: int,
++        intermediate: int,
++        expert: int,
++        layout: str,
++        norm: bool,
++        scaling_mode: ExpertAffinityScaleMode,
++        platform_target: Platforms,
++    ):
++        framework = UnitTestFramework(
++            test_manager=test_manager,
++            kernel_entry=moe_tkg,
++            torch_ref=_relu2_fp8_compact_ref,
++            kernel_input_generator=lambda _: _build_relu2_fp8_compact_inputs(
++                tokens, hidden, intermediate, expert, layout, norm, scaling_mode
++            ),
++            output_tensor_descriptor=lambda ki: {"out": np.zeros(ki["hidden_input"].shape, dtype=ki["output_dtype"])},
++        )
++        framework.run_test(
++            test_config=None,
++            compiler_args=CompilerArgs(logical_nc_config=2, platform_target=platform_target),
++            rtol=2e-2,
++            # Outputs are O(1); the absolute floor absorbs bf16 rounding of near-zero sums.
++            atol=1e-2,
++            inference_args=TKG_INFERENCE_ARGS,
++        )
+diff --git a/test/integration/nkilib/core/moe/moe_tkg/test_moe_tkg_relu2_norm.py b/test/integration/nkilib/core/moe/moe_tkg/test_moe_tkg_relu2_norm.py
+new file mode 100644
+index 0000000..10aaf19
+--- /dev/null
++++ b/test/integration/nkilib/core/moe/moe_tkg/test_moe_tkg_relu2_norm.py
+@@ -0,0 +1,84 @@
++"""Hardware test: non-gated SquaredReLU decode (moe_tkg with skip_gate_proj=True) at Ergo per-rank shapes."""
++import pytest
++import nki.language as nl
++import torch
++
++from test.integration.nkilib.core.moe.moe_tkg import test_moe_tkg as base
++from test.integration.nkilib.core.moe.moe_tkg.test_moe_tkg_utils import build_moe_tkg as _orig_build
++from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode
++from nkilib.core.utils.common_types import QuantizationType
++from test.utils.unit_test_framework import torch_ref_wrapper
++
++
++import numpy as np
++
++
++def _build_skip_gate(**kw):
++    ki = _orig_build(**kw)
++    ki["skip_gate_proj"] = True
++    E, H = ki["expert_down_weights"].shape[0], ki["expert_down_weights"].shape[-1]
++    rng = np.random.default_rng(123)
++    # non-constant per-expert, per-hidden-index scale so a wrong H mapping is detected
++    w = (0.5 + (np.arange(H)[None, :] % 97) / 97.0 + rng.random((E, 1))).astype(np.float32)
++    ki["expert_output_norm_scale"] = w
++    ki["expert_output_norm_eps"] = 1e-12
++    return ki
++
++
++def _relu2_ref(hidden_input, expert_gate_up_weights, expert_down_weights, expert_output_norm_scale=None, expert_output_norm_eps=1e-12, **kw):
++    # all-expert, NO_SCALE: out = sum_e relu(h @ up_e)^2 @ down_e   (gate slot of the weights is ignored)
++    h = hidden_input.float()
++    up = expert_gate_up_weights[:, :, 1, :].float()  # [E, H, I]
++    down = expert_down_weights.float()  # [E, I, H]
++    out = torch.zeros(h.shape[0], down.shape[-1], dtype=torch.float32)
++    for e in range(up.shape[0]):
++        a = torch.relu(h @ up[e]).square()
++        y = (a @ down[e]).to(hidden_input.dtype).float()   # kernel rounds y_e to io dtype before the norm
++        if expert_output_norm_scale is not None:
++            w = expert_output_norm_scale[e].float()
++            y = y / torch.sqrt(y.square().mean(-1, keepdim=True) + expert_output_norm_eps) * w
++        out += y
++    return {"out": out.to(kw["output_dtype"] if isinstance(kw.get("output_dtype"), torch.dtype) else hidden_input.dtype)}
++
++
++import inspect
++from nkilib.core.moe import moe_tkg as _kernel
++
++
++def _relu2_ref_kw(**kw):
++    return _relu2_ref(**kw)
++
++
++_relu2_ref_kw.__signature__ = inspect.signature(_kernel)
++_ref = torch_ref_wrapper(_relu2_ref_kw)
++
++
++@pytest.mark.parametrize(
++    "tokens, hidden, intermediate, expert",
++    [
++        (4, 3072, 512, 2),     # sanity
++        (4, 8192, 4096, 4),    # Ergo per-rank shape (EP64: 4 experts/rank), small batch
++        (32, 8192, 4096, 4),
++    ],
++    ids=lambda v: str(v),
++)
++def test_moe_tkg_relu2_nongated_norm(test_manager, tokens, hidden, intermediate, expert, monkeypatch):
++    monkeypatch.setattr(base, "build_moe_tkg", _build_skip_gate)
++    base._run_moe_tkg_test(
++        test_manager=test_manager,
++        vnc=2,
++        tokens=tokens,
++        hidden=hidden,
++        intermediate=intermediate,
++        expert=expert,
++        top_k=None,
++        act_fn=ActFnType.SquaredReLU,
++        scale_mode=ExpertAffinityScaleMode.NO_SCALE,
++        all_expert=True,
++        clamp=False,
++        bias=False,
++        q_dtype=None,
++        q_type=QuantizationType.NONE,
++        dtype=nl.bfloat16,
++        torch_ref=_ref,
++    )

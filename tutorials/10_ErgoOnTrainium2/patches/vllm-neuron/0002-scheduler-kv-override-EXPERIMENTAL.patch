@@ -1,0 +1,29 @@
+# scheduler_override.patch: ERGO_KV_CONCURRENCY_OVERRIDE for vllm_neuron NeuronScheduler.
+# Base: vllm-neuron commit 77f7d03. This is the only hunk set; apply with: git apply scheduler_override.patch
+# WARNING: it oversubscribes the KV admission cap (worst-case max_model_len per request) and relies on
+# vLLM preemption if the KV pool is exhausted. Preemption on Neuron is UNVERIFIED; do not use without testing.
+# Lines before the first 'diff --git' line are ignored by git apply.
+diff --git a/vllm_neuron/vllm/core/scheduler.py b/vllm_neuron/vllm/core/scheduler.py
+index e374795..6486116 100644
+--- a/vllm_neuron/vllm/core/scheduler.py
++++ b/vllm_neuron/vllm/core/scheduler.py
+@@ -8,6 +8,7 @@ bucket-aware admission control.
+ """
+ 
+ import logging
++import os
+ from collections import deque
+ from enum import Enum, auto
+ from typing import TYPE_CHECKING
+@@ -366,6 +367,11 @@ class NeuronScheduler(Scheduler):
+         self._max_kv_concurrent = (
+             max_concurrent if max_concurrent > 0 else self.max_num_seqs
+         )
++        # Ergo: allow overriding the worst-case KV admission cap (oversubscribe;
++        # relies on vLLM preemption if the pool is exhausted).
++        _ov = os.environ.get("ERGO_KV_CONCURRENCY_OVERRIDE")
++        if _ov:
++            self._max_kv_concurrent = int(_ov)
+ 
+         # A prefill step hides the running decodes from the base scheduler. When
+         # the base scheduler then cannot allocate KV blocks for the prefill, the

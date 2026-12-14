@@ -16,6 +16,7 @@ If you're looking for technical samples that show how to run specific models on 
 |[How to create a really fast question answering mechanism?](tutorials/05_FastQuestionAnsweringWithBertQA/)|Deploy a BertQA model to Inferentia1 and SageMaker to build a fast and cheap Q&A mechanism|
 |[How to classify pieces of text via Natural Language Inference?](tutorials/08_TextClassificationWithNaturalLanguageInference)|Classify texts on custom selected topics with BART and inf2 instances|
 |[How to setup inference for Qwen models on AWS Inferentia2?](tutorials/09_QwenInferenceWithNxDI)|Deploy Qwen models on AWS Inferentia2 using NeuronX Distributed Inference with tensor parallelism and optimized compilation|
+|[How to serve a 1.1T-parameter MoE coding model (Amazon Ergo) on one trn2.48xlarge?](tutorials/10_ErgoOnTrainium2)|Convert MXFP4 weights to FP8, patch NKI MoE kernels and vLLM-Neuron, and serve an OpenAI-compatible API with tool calling on Trainium2 (TP64/EP64)|
 
 ## Contributing
 If you have a question related to a business challenge that must be answered by an accelerated AI/ML solution, like the content in this repo, then you can contribute. You can just open an issue with your question or if you have the skills, implement a solution (tutorial, workshop, etc.) using Jupyter notebooks (for SageMaker Studio or Notebook Instances) and create a pull request. We appreciate your help.

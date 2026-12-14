@@ -1,0 +1,548 @@
+--- a/src/nkilib_src/nkilib/core/moe/moe_tkg/mlp_tkg_down_projection_lhs_rhs_swap.py
++++ b/src/nkilib_src/nkilib/core/moe/moe_tkg/mlp_tkg_down_projection_lhs_rhs_swap.py
+@@ -27,7 +27,7 @@
+     MLPTKGConstantsDimensionSizes,
+     MLPTKGConstantsDownTileCounts,
+ )
+-from .projection_utils import _down_proj_dge_mode
++from .projection_utils import _down_proj_dge_mode, weight_dma_engine
+ 
+ 
+ def down_projection_lhs_rhs_swap(
+@@ -54,6 +54,10 @@
+     Tiled computation:
+         H/128 * [ I/128 * (Weight[128, 128] @ Hidden[128, T]) ]
+ 
++    Weight tiles of shape [I0, HTile] are loaded one I tile per copy. Weight tiles of shape
++    [I0, i_tiles_per_copy, HTile] (auto-alloc) are loaded i_tiles_per_copy I tiles per copy over HWDGE,
++    round-robin over the weight DMA queues; the matmuls are the same in both cases.
++
+     Args:
+         hidden (nl.NkiTensor): [I0, I1, T] — hidden activations in SBUF
+         weight (NkiTensor): [I, H_per_shard] — pre-sharded weight matrix
+@@ -92,59 +96,71 @@
+         )
+         result_psums.append(result_psum)
+ 
+-    for hidden_tiles in TiledRange(H, tiles.HTile):
+-        h1_offset = hidden_tiles.start_offset // H0
++    if weight_tiles[0].ndim == 3:
++        _down_projection_grouped_matmuls(
++            hidden=hidden,
++            weight=weight,
++            weight_tiles=weight_tiles,
++            result_psums=result_psums,
++            per_bank_t=per_bank_t,
++            dims=dims,
++            tiles=tiles,
++            params=params,
++        )
++    else:
++        for hidden_tiles in TiledRange(H, tiles.HTile):
++            h1_offset = hidden_tiles.start_offset // H0
+ 
+-        weight_hbm_tile_slice = weight.slice(dim=1, start=hidden_tiles.start_offset, end=hidden_tiles.end_offset)
++            weight_hbm_tile_slice = weight.slice(dim=1, start=hidden_tiles.start_offset, end=hidden_tiles.end_offset)
+ 
+-        for i_tile in TiledRange(I, I0):
+-            # Load weight [I0, HTile] from HBM into SBUF tile
+-            weight_idx = (
+-                weight_base_idx + hidden_tiles.index * num_i_tiles + i_tile.index
+-            ) % tiles.num_allocated_w_tile
++            for i_tile in TiledRange(I, I0):
++                # Load weight [I0, HTile] from HBM into SBUF tile
++                weight_idx = (
++                    weight_base_idx + hidden_tiles.index * num_i_tiles + i_tile.index
++                ) % tiles.num_allocated_w_tile
+ 
+-            hidden_sb_tile_slice = hidden.slice(dim=0, start=0, end=i_tile.size).slice(
+-                dim=1, start=i_tile.index, end=i_tile.index + 1
+-            )
+-            weight_sb_tile_slice = (
+-                weight_tiles[weight_idx]
+-                .slice(dim=0, start=0, end=i_tile.size)
+-                .slice(dim=1, start=0, end=hidden_tiles.size)
+-            )
+-
+-            nisa.dma_copy(
+-                dst=weight_sb_tile_slice,
+-                src=weight_hbm_tile_slice.slice(dim=0, start=i_tile.start_offset, end=i_tile.end_offset),
+-                dge_mode=_down_proj_dge_mode(tensor=weight, use_dge=use_dge, auto_alloc=sbm.is_auto_alloc()),
+-            )
++                hidden_sb_tile_slice = hidden.slice(dim=0, start=0, end=i_tile.size).slice(
++                    dim=1, start=i_tile.index, end=i_tile.index + 1
++                )
++                weight_sb_tile_slice = (
++                    weight_tiles[weight_idx]
++                    .slice(dim=0, start=0, end=i_tile.size)
++                    .slice(dim=1, start=0, end=hidden_tiles.size)
++                )
+ 
+-            """
+-            When use_tkg_down_proj_optimized_layout is disabled, the weight-tile access pattern
+-            uses a stride of H1_shard. When enabled, the framework permutes the weights so
+-            that the weight tile can be accessed without any stride.
+-            """
+-            if params.use_tkg_down_proj_optimized_layout:
+-                for h1_tile in TiledRange(hidden_tiles.size, H0):
+-                    psum_idx, psum_offset = divmod(h1_offset + h1_tile.index, per_bank_t)
+-                    nisa.nc_matmul(
+-                        dst=result_psums[psum_idx][0:H0, nl.ds(psum_offset * T, T)],
+-                        stationary=weight_sb_tile_slice.slice(
+-                            dim=1, start=h1_tile.start_offset, end=h1_tile.end_offset
+-                        ),
+-                        moving=hidden_sb_tile_slice,
+-                    )
+-            else:
+-                num_h_tiles = div_ceil(hidden_tiles.size, H0)
+-                weight_reshaped = weight_sb_tile_slice.reshape_dim(dim=1, shape=(H0, num_h_tiles)).permute(
+-                    dims=(0, 2, 1)
++                nisa.dma_copy(
++                    dst=weight_sb_tile_slice,
++                    src=weight_hbm_tile_slice.slice(dim=0, start=i_tile.start_offset, end=i_tile.end_offset),
++                    dge_mode=_down_proj_dge_mode(tensor=weight, use_dge=use_dge, auto_alloc=sbm.is_auto_alloc()),
+                 )
+-                for h1_tile in TiledRange(hidden_tiles.size, H0):
+-                    psum_idx, psum_offset = divmod(h1_offset + h1_tile.index, per_bank_t)
+-                    nisa.nc_matmul(
+-                        dst=result_psums[psum_idx][0:H0, nl.ds(psum_offset * T, T)],
+-                        stationary=weight_reshaped.select(dim=1, index=h1_tile.index),
+-                        moving=hidden_sb_tile_slice,
++
++                """
++                When use_tkg_down_proj_optimized_layout is disabled, the weight-tile access pattern
++                uses a stride of H1_shard. When enabled, the framework permutes the weights so
++                that the weight tile can be accessed without any stride.
++                """
++                if params.use_tkg_down_proj_optimized_layout:
++                    for h1_tile in TiledRange(hidden_tiles.size, H0):
++                        psum_idx, psum_offset = divmod(h1_offset + h1_tile.index, per_bank_t)
++                        nisa.nc_matmul(
++                            dst=result_psums[psum_idx][0:H0, nl.ds(psum_offset * T, T)],
++                            stationary=weight_sb_tile_slice.slice(
++                                dim=1, start=h1_tile.start_offset, end=h1_tile.end_offset
++                            ),
++                            moving=hidden_sb_tile_slice,
++                        )
++                else:
++                    num_h_tiles = div_ceil(hidden_tiles.size, H0)
++                    weight_reshaped = weight_sb_tile_slice.reshape_dim(dim=1, shape=(H0, num_h_tiles)).permute(
++                        dims=(0, 2, 1)
+                     )
++                    for h1_tile in TiledRange(hidden_tiles.size, H0):
++                        psum_idx, psum_offset = divmod(h1_offset + h1_tile.index, per_bank_t)
++                        nisa.nc_matmul(
++                            dst=result_psums[psum_idx][0:H0, nl.ds(psum_offset * T, T)],
++                            stationary=weight_reshaped.select(dim=1, index=h1_tile.index),
++                            moving=hidden_sb_tile_slice,
++                        )
+ 
+     # Reshape output to 2D for PSUM copy (skip flatten if already 2D)
+     if output_tile.ndim > 2:
+@@ -189,3 +205,88 @@
+             data2=bias_tile_broadcasted,
+             op=nl.add,
+         )
++
++
++def _down_projection_grouped_matmuls(
++    hidden: nl.NkiTensor,
++    weight: nl.NkiTensor,
++    weight_tiles: list[nl.NkiTensor],
++    result_psums: list[nl.NkiTensor],
++    per_bank_t: int,
++    dims: MLPTKGConstantsDimensionSizes,
++    tiles: MLPTKGConstantsDownTileCounts,
++    params: MLPParameters,
++):
++    """
++    Down projection matmuls with weight copies of i_tiles_per_copy I tiles into [I0, i_tiles_per_copy, HTile] tiles.
++
++    Slot j of a copy holds weight rows (first_i_tile + j) * I0 + [0, I0), so each I tile feeds exactly the matmuls
++    of the one-I-tile-per-copy loop, in the same order (same PSUM accumulation order).
++
++    Args:
++        hidden (nl.NkiTensor): [I0, I1, T] — hidden activations in SBUF
++        weight (nl.NkiTensor): [I, H_per_shard] — pre-sharded weight matrix, I a multiple of I0
++        weight_tiles (list[nl.NkiTensor]): ring of [I0, i_tiles_per_copy, HTile] SBUF tiles
++        result_psums (list[nl.NkiTensor]): PSUM banks, per_bank_t H1 tiles of T columns each
++        per_bank_t (int): Number of H1 tiles per PSUM bank
++    """
++    I0, _, T = hidden.shape
++    I = weight.shape[0]
++    H0 = dims.H0
++    num_i_tiles = I // I0
++    i_tiles_per_copy = weight_tiles[0].shape[1]
++    num_copies_per_h_tile = div_ceil(num_i_tiles, i_tiles_per_copy)
++    kernel_assert(I % I0 == 0, f"Grouped down projection weight load needs I ({I}) to be a multiple of {I0}")
++
++    for hidden_tiles in TiledRange(dims.H_per_shard, tiles.HTile):
++        h1_offset = hidden_tiles.start_offset // H0
++        weight_hbm_tile_slice = weight.slice(dim=1, start=hidden_tiles.start_offset, end=hidden_tiles.end_offset)
++
++        for copy_tile in TiledRange(num_i_tiles, i_tiles_per_copy):
++            copy_idx = hidden_tiles.index * num_copies_per_h_tile + copy_tile.index
++            weight_idx = (tiles.weight_base_idx + copy_idx) % tiles.num_allocated_w_tile
++            weight_sb_copy = (
++                weight_tiles[weight_idx]
++                .slice(dim=1, start=0, end=copy_tile.size)
++                .slice(dim=2, start=0, end=hidden_tiles.size)
++            )
++            # [copy_tile.size * I0, HTile] rows → [I0, copy_tile.size, HTile]: partition p, slot j ← row j * I0 + p
++            weight_hbm_copy = (
++                weight_hbm_tile_slice.slice(dim=0, start=copy_tile.start_offset * I0, end=copy_tile.end_offset * I0)
++                .reshape_dim(dim=0, shape=(copy_tile.size, I0))
++                .permute(dims=(1, 0, 2))
++            )
++            nisa.dma_copy(
++                dst=weight_sb_copy,
++                src=weight_hbm_copy,
++                dge_mode=nisa.dge_mode.hwdge,
++                engine=weight_dma_engine(copy_idx),
++            )
++
++            for i_slot in range(copy_tile.size):
++                i_tile_idx = copy_tile.start_offset + i_slot
++                hidden_sb_tile_slice = hidden.slice(dim=1, start=i_tile_idx, end=i_tile_idx + 1)
++                weight_sb_tile_slice = weight_sb_copy.select(dim=1, index=i_slot)
++
++                if params.use_tkg_down_proj_optimized_layout:
++                    for h1_tile in TiledRange(hidden_tiles.size, H0):
++                        psum_idx, psum_offset = divmod(h1_offset + h1_tile.index, per_bank_t)
++                        nisa.nc_matmul(
++                            dst=result_psums[psum_idx][0:H0, nl.ds(psum_offset * T, T)],
++                            stationary=weight_sb_tile_slice.slice(
++                                dim=1, start=h1_tile.start_offset, end=h1_tile.end_offset
++                            ),
++                            moving=hidden_sb_tile_slice,
++                        )
++                else:
++                    num_h_tiles = div_ceil(hidden_tiles.size, H0)
++                    weight_reshaped = weight_sb_tile_slice.reshape_dim(dim=1, shape=(H0, num_h_tiles)).permute(
++                        dims=(0, 2, 1)
++                    )
++                    for h1_tile in TiledRange(hidden_tiles.size, H0):
++                        psum_idx, psum_offset = divmod(h1_offset + h1_tile.index, per_bank_t)
++                        nisa.nc_matmul(
++                            dst=result_psums[psum_idx][0:H0, nl.ds(psum_offset * T, T)],
++                            stationary=weight_reshaped.select(dim=1, index=h1_tile.index),
++                            moving=hidden_sb_tile_slice,
++                        )
+--- a/src/nkilib_src/nkilib/core/moe/moe_tkg/mlp_tkg_down_projection.py
++++ b/src/nkilib_src/nkilib/core/moe/moe_tkg/mlp_tkg_down_projection.py
+@@ -29,7 +29,13 @@
+     MLPTKGConstantsGateUpTileCounts,
+ )
+ from .mlp_tkg_down_projection_lhs_rhs_swap import down_projection_lhs_rhs_swap
+-from .projection_utils import _down_proj_dge_mode, adaptive_dge_mode, prepare_down_bias_and_scale
++from .projection_utils import (
++    WEIGHT_DMA_NUM_BUFFERS,
++    _down_proj_dge_mode,
++    adaptive_dge_mode,
++    prepare_down_bias_and_scale,
++    weight_dma_rows_per_copy,
++)
+ 
+ _DGE_MODE_UNKNOWN = 0  # Compiler decides best DMA mode internally
+ _DGE_MODE_NONE = 3  # Use STATIC DMA mode
+@@ -285,13 +291,35 @@
+     tiles = MLPTKGConstants.calculate_down_tiles(params, dims, gate_tile_info, sbm)
+ 
+     _fp8_e4m3_tile_dtype = resolve_fp8_e4m3_dtype(params.dtype_mode)
++    w_tile_dtype = _fp8_e4m3_tile_dtype if str(down_w.dtype) == "float8e4" else down_w.dtype
++
++    # Auto-alloc LHS/RHS swap: stream several I tiles per copy into a deeper ring of [I0, i_per_copy, HTile] tiles
++    # (static weight addresses only: runtime-indexed loads keep their DGE mode)
++    use_grouped_weight_load = (
++        sbm.is_auto_alloc()
++        and not params.use_tkg_down_proj_column_tiling
++        and not use_dge
++        and adaptive_dge_mode(down_w_view) == _DGE_MODE_NONE
++        and nisa.get_nc_version() != nisa.nc_version.gen2
++        and dims.I % dims.I0 == 0
++    )
++    i_tiles_per_copy = 1
++    if use_grouped_weight_load:
++        i_tiles_per_copy = weight_dma_rows_per_copy(
++            num_rows=dims.I // dims.I0, row_bytes=dims.I0 * tiles.HTile * sizeinbytes(w_tile_dtype)
++        )
++        tiles = MLPTKGConstantsDownTileCounts(
++            HTile=tiles.HTile,
++            num_allocated_w_tile=WEIGHT_DMA_NUM_BUFFERS,
++            weight_base_idx=0,
++        )
+ 
+     weight_tiles = []
+     for w_tile_idx in range(tiles.num_allocated_w_tile):
+         weight_tile = sbm.alloc_stack(
+-            (dims.I0, tiles.HTile),
++            (dims.I0, i_tiles_per_copy, tiles.HTile) if use_grouped_weight_load else (dims.I0, tiles.HTile),
+             name=f"down_w_tile_{w_tile_idx}",
+-            dtype=_fp8_e4m3_tile_dtype if str(down_w.dtype) == "float8e4" else down_w.dtype,
++            dtype=w_tile_dtype,
+             buffer=nl.sbuf,
+         )
+         weight_tiles.append(weight_tile)
+--- a/src/nkilib_src/nkilib/core/moe/moe_tkg/mlp_tkg_gate_up_projection_lhs_rhs_swap.py
++++ b/src/nkilib_src/nkilib/core/moe/moe_tkg/mlp_tkg_gate_up_projection_lhs_rhs_swap.py
+@@ -27,7 +27,12 @@
+     MLPTKGConstantsDimensionSizes,
+     MLPTKGConstantsGateUpTileCounts,
+ )
+-from .projection_utils import _load_transposed_tile
++from .projection_utils import (
++    WEIGHT_DMA_NUM_BUFFERS,
++    _load_transposed_tile,
++    weight_dma_engine,
++    weight_dma_rows_per_copy,
++)
+ 
+ # Fused gate/up tile size per partition; covers a decode-size H shard in a few DMAs (not tuned)
+ _FUSED_GATE_UP_TILE_BYTES = 8 * 1024
+@@ -226,6 +231,140 @@
+         )
+ 
+ 
++def _up_projection_packed_lhs_rhs_swap(
++    hidden: nl.NkiTensor,
++    weight: nl.NkiTensor,
++    bias: nl.NkiTensor,
++    dequant_scale: nl.NkiTensor,
++    output_tile: nl.NkiTensor,
++    bias_tile: nl.NkiTensor,
++    dequant_tile: nl.NkiTensor,
++    w_tile_dtype,
++    dims: MLPTKGConstantsDimensionSizes,
++    params: MLPParameters,
++    sbm: SbufManager,
++    use_dge: bool = False,
++):
++    """
++    Up projection (no gate) of one H shard over the full I, with the I tile outputs packed into few PSUM banks.
++
++    Each PSUM bank holds _psum_fmax // T I tiles of [I0, T], so all of I accumulates at once and each weight copy
++    is a [H0, h1_per_copy, I] block: h1_per_copy * I contiguous bytes per partition, about
++    WEIGHT_DMA_TARGET_BYTES per copy, streamed through a ring of WEIGHT_DMA_NUM_BUFFERS tiles round-robin over the
++    weight DMA queues. Every output element accumulates the same matmuls in the same H order as the I-sharded
++    path (gate_up_projection_lhs_rhs_swap), and the PSUM drain applies the same per-I-tile copies.
++
++    Args:
++        hidden (NkiTensor): [H0, T, H1_shard] or [H0, H1_shard, T] — pre-sharded, pre-sliced on T
++        weight (NkiTensor): [H_per_shard, I] — pre-sharded up weight, I a multiple of I0
++        bias (NkiTensor): [I] or [1, I] or None
++        dequant_scale (NkiTensor): dequantization scale or None
++        output_tile (NkiTensor): [I0, I / I0, T] output buffer
++        bias_tile (NkiTensor): [I0, I / I0] bias buffer, or None
++        dequant_tile (NkiTensor): dequant buffer ([I0, I / I0] for row quant, [I0, 1] for static quant), or None
++        w_tile_dtype: SBUF dtype of the weight tiles
++    """
++    H0 = dims.H0
++    T = dims.T
++    I0 = dims.I0
++    I = weight.shape[1]
++    num_i_tiles = I // I0
++    hidden_h1_dim = dims.hidden_layout.get_h1_dim()
++    kernel_assert(I % I0 == 0, f"Packed up projection needs I ({I}) to be a multiple of {I0}")
++
++    is_bias = bias is not None and dims.shard_id == 0
++    if is_bias:
++        _load_transposed_tile(
++            src_tensor=bias,
++            dst_tile=bias_tile,
++            total_size=I,
++            tile_size=I0,
++            op_name="up_packed_b",
++            sbm=sbm,
++            use_dge=use_dge,
++        )
++    if params.quant_params.is_quant_row():
++        _load_transposed_tile(
++            src_tensor=dequant_scale.select(dim=0, index=0),
++            dst_tile=dequant_tile,
++            total_size=I,
++            tile_size=I0,
++            op_name="up_packed_dq",
++            sbm=sbm,
++            use_dge=use_dge,
++        )
++
++    # PSUM banks with i_tiles_per_bank I tiles of [I0, T] each
++    i_tiles_per_bank = dims._psum_fmax // T
++    result_psums = []
++    for bank_idx in range(div_ceil(num_i_tiles, i_tiles_per_bank)):
++        result_psum = nl.ndarray(
++            shape=(dims._pmax, dims._psum_fmax),
++            dtype=nl.float32,
++            name=f"up_packed_{sbm.get_name_prefix()}_psum_{bank_idx}",
++            buffer=nl.psum,
++        )
++        result_psums.append(result_psum)
++
++    # Weight ring: [H0, h1_per_copy, I] per copy
++    h1_per_copy = weight_dma_rows_per_copy(num_rows=dims.H1_shard, row_bytes=H0 * I * sizeinbytes(w_tile_dtype))
++    weight_tiles = []
++    for w_tile_idx in range(WEIGHT_DMA_NUM_BUFFERS):
++        weight_tile = sbm.alloc_stack(
++            (H0, h1_per_copy, I),
++            name=f"up_packed_w_tile_{w_tile_idx}",
++            dtype=w_tile_dtype,
++        )
++        weight_tiles.append(weight_tile)
++
++    weight_h = weight.reshape_dim(dim=0, shape=(H0, dims.H1_shard))
++    for copy_tile in TiledRange(dims.H1_shard, h1_per_copy):
++        weight_sb = weight_tiles[copy_tile.index % WEIGHT_DMA_NUM_BUFFERS].slice(dim=1, start=0, end=copy_tile.size)
++        nisa.dma_copy(
++            dst=weight_sb,
++            src=weight_h.slice(dim=1, start=copy_tile.start_offset, end=copy_tile.end_offset),
++            dge_mode=nisa.dge_mode.hwdge,
++            engine=weight_dma_engine(copy_tile.index),
++        )
++        for h1_slot in range(copy_tile.size):
++            hidden_tile = hidden.select(dim=hidden_h1_dim, index=copy_tile.start_offset + h1_slot)
++            weight_row = weight_sb.select(dim=1, index=h1_slot)
++            for i_tile in TiledRange(I, I0):
++                bank_idx, bank_slot = divmod(i_tile.index, i_tiles_per_bank)
++                nisa.nc_matmul(
++                    result_psums[bank_idx][0:I0, nl.ds(bank_slot * T, T)],
++                    weight_row.slice(dim=1, start=i_tile.start_offset, end=i_tile.end_offset),
++                    hidden_tile,
++                )
++
++    # ---------- PSUM to output (same per-I-tile copies as _copy_psums_to_output), then bias ----------
++    for i_tile in TiledRange(I, I0):
++        bank_idx, bank_slot = divmod(i_tile.index, i_tiles_per_bank)
++        dequant_tile_view = None
++        if params.quant_params.is_quant():
++            dequant_tile_view = dequant_tile.slice(dim=0, start=0, end=i_tile.size)
++            if params.quant_params.is_quant_row():
++                dequant_tile_view = dequant_tile_view.slice(dim=1, start=i_tile.index, end=i_tile.index + 1).broadcast(
++                    dim=1, size=T
++                )
++        interleave_copy(
++            index=i_tile.index,
++            dst=output_tile.slice(dim=0, start=0, end=i_tile.size).select(dim=1, index=i_tile.index),
++            src=result_psums[bank_idx][0 : i_tile.size, nl.ds(bank_slot * T, T)],
++            scale=dequant_tile_view,
++            bias=None,
++        )
++
++    if is_bias:
++        bias_tile_view = bias_tile.slice(dim=1, start=0, end=num_i_tiles).expand_dim(dim=2).broadcast(dim=2, size=T)
++        nisa.tensor_tensor(
++            dst=output_tile,
++            data1=output_tile,
++            data2=bias_tile_view,
++            op=nl.add,
++        )
++
++
+ def _gate_up_projection_fused_lhs_rhs_swap(
+     hidden: nl.NkiTensor,
+     weight: nl.NkiTensor,
+@@ -373,6 +512,7 @@
+ )
+ from .mlp_tkg_constants import MLPTKGConstants
+ from .projection_utils import (
++    _DGE_MODE_NONE,
+     adaptive_dge_mode,
+     prepare_gate_up_bias_and_scale,
+ )
+@@ -458,8 +598,22 @@
+         up_sb_view = up_sb_fp32
+         gate_sb_view = None
+ 
++    # Auto-alloc, no gate: the up projection covers all of I at once when its outputs fit in half of the PSUM banks
++    # (_psum_fmax // T I tiles per bank), which lets each weight copy span full I rows
++    use_packed_up_load = (
++        params.skip_gate_proj
++        and sbm.is_auto_alloc()
++        and not use_dge
++        and adaptive_dge_mode(up_w) == _DGE_MODE_NONE
++        and nisa.get_nc_version() != nisa.nc_version.gen2
++        and weight_tile_ring is None
++        and dims.I % dims.I0 == 0
++        and dims.T <= dims._psum_fmax
++        and div_ceil(num_I_tiles, dims._psum_fmax // dims.T) <= dims._psum_bmax // 2
++    )
++
+     # ---------------- quantization ----------------
+-    I_shard_size = min(dims.max_I_shard_size, dims.I)
++    I_shard_size = dims.I if use_packed_up_load else min(dims.max_I_shard_size, dims.I)
+     gate_dequant_tile = up_dequant_tile = None
+     if params.quant_params.is_quant_static():
+         par_dim = dims.I0
+@@ -526,6 +680,25 @@
+ 
+     # ---------------- Allocate Weight Tiles ----------------
+     tiles = MLPTKGConstants.calculate_gate_up_tiles(params, dims, sbm, share_memory_scope)
++    if use_packed_up_load:
++        _fp8_e4m3_tile_dtype = resolve_fp8_e4m3_dtype(params.dtype_mode)
++        h_offset = dims.H1_offset * dims.H0
++        t_dim = dims.hidden_layout.get_t_dim()
++        _up_projection_packed_lhs_rhs_swap(
++            hidden=hidden.slice(dim=t_dim, start=T_offset, end=T_offset + dims.T),
++            weight=up_w.slice(dim=0, start=h_offset, end=h_offset + dims.H_per_shard),
++            bias=up_b.slice(dim=0, start=0, end=dims.I) if up_b is not None else None,
++            dequant_scale=up_w_scale,
++            output_tile=up_sb_view,
++            bias_tile=bias_tile,
++            dequant_tile=up_dequant_tile,
++            w_tile_dtype=_fp8_e4m3_tile_dtype if str(up_w.dtype) == "float8e4" else up_w.dtype,
++            dims=dims,
++            params=params,
++            sbm=sbm,
++            use_dge=use_dge,
++        )
++        return tiles, gate_sb_view, up_sb_view, gate_up_recv
+     use_old_sharding_shape = sbm.is_auto_alloc() or share_memory_scope
+     weight_tiles = []
+     HTile_h1 = div_ceil(tiles.HTile, dims.H0)
+--- a/src/nkilib_src/nkilib/core/moe/moe_tkg/projection_utils.py
++++ b/src/nkilib_src/nkilib/core/moe/moe_tkg/projection_utils.py
+@@ -14,6 +14,8 @@
+ 
+ """Utility functions for MLP TKG kernel including input loading, normalization, and output transpose."""
+ 
++import os
++
+ import nki.isa as nisa
+ import nki.language as nl
+ 
+@@ -845,3 +847,36 @@
+     if use_dge or (auto_alloc and nisa.get_nc_version() == nisa.nc_version.gen3 and mode == _DGE_MODE_UNKNOWN):
+         return nisa.dge_mode.hwdge
+     return mode
++
++
++# ---------- Weight-stream DMA tuning (auto-alloc LHS/RHS swap decode projections) ----------
++# Decode MoE is bound by the HBM weight stream. Large copies amortize the fixed per-DMA cost, a deeper ring keeps
++# several copies in flight while the TensorEngine drains older slots, and two HWDGE queues (Sync and Scalar
++# sequencers) let consecutive copies run concurrently instead of one at a time on a single queue.
++# The environment overrides are for tuning only; the defaults are what the kernel uses.
++WEIGHT_DMA_TARGET_BYTES = int(os.environ.get("NKILIB_MOE_TKG_WEIGHT_DMA_BYTES", 2 * 1024 * 1024))
++WEIGHT_DMA_NUM_BUFFERS = int(os.environ.get("NKILIB_MOE_TKG_WEIGHT_DMA_BUFFERS", 3))
++# "1": round-robin the Sync and Scalar HWDGE queues; "0" (default, measured faster on Trn2 decode): Sync queue only
++WEIGHT_DMA_ROUND_ROBIN = os.environ.get("NKILIB_MOE_TKG_WEIGHT_DMA_ROUND_ROBIN", "0") == "1"
++
++
++def weight_dma_engine(dma_idx: int):
++    """HWDGE issuing engine for the dma_idx-th weight copy of a projection: Sync, alternating with Scalar."""
++    if WEIGHT_DMA_ROUND_ROBIN and dma_idx % 2 == 1:
++        return nisa.engine.scalar
++    return nisa.engine.sync
++
++
++def weight_dma_rows_per_copy(num_rows: int, row_bytes: int) -> int:
++    """
++    Rows per weight copy so that each copy moves about WEIGHT_DMA_TARGET_BYTES, balanced over the copies.
++
++    Args:
++        num_rows (int): Total number of rows (e.g. H1 or I tiles) to stream.
++        row_bytes (int): Bytes of one row across all partitions.
++
++    Returns:
++        int: Rows per copy, in [1, num_rows].
++    """
++    rows_cap = max(1, WEIGHT_DMA_TARGET_BYTES // row_bytes)
++    return div_ceil(num_rows, div_ceil(num_rows, rows_cap))
