@@ -1,0 +1,53 @@
+diff --git a/vllm_neuron/model/ergo/model.py b/vllm_neuron/model/ergo/model.py
+index 7da868b..40b1711 100644
+--- a/vllm_neuron/model/ergo/model.py
++++ b/vllm_neuron/model/ergo/model.py
+@@ -14,6 +14,7 @@ Ergo specifics:
+ """
+ 
+ import logging
++import os
+ 
+ import torch
+ from torch import nn
+@@ -48,6 +49,10 @@ logger = logging.getLogger(__name__)
+ MOE_TKG_MAX_TOKENS = 128
+ MOE_CTE_MIN_TOKENS = 128
+ MOE_CTE_BLOCK = 256
++# ERGO_CTE_HYBRID=1: prefill MoE uses the shard_on_i_hybrid kernel, whose dynamic loop runs only the blocks that hold
++# tokens (conditions from build_blockwise_mapping) instead of all N static blocks. Read ONCE at import: env reads inside
++# traced code break the Dynamo trace. Default off = shard_on_i, unchanged.
++ERGO_CTE_HYBRID = os.environ.get("ERGO_CTE_HYBRID", "0") == "1"
+ 
+ 
+ # ----------------------------------------------------------------------------
+@@ -560,7 +565,7 @@ class ErgoMoE(nn.Module):
+             + ep_group.rank_in_group_tensor.reshape(()).to(torch.int32) * self.E_L
+         )
+         aff_local = NF.get_local_expert_affinities(aff, local_idx)
+-        masked, tok_pos, blk_exp, _ = NF.build_blockwise_mapping(
++        masked, tok_pos, blk_exp, conditions = NF.build_blockwise_mapping(
+             expert_affinities=aff_local,
+             num_local_experts=self.E_L,
+             num_experts_per_token=self.K,
+@@ -568,8 +573,19 @@ class ErgoMoE(nn.Module):
+             moe_group=ep_group,
+             tp_degree=1,
+         )
++        if ERGO_CTE_HYBRID:
++            # Live blocks are 0..sum(conditions)-1 (each expert's ceil(n_e/B) blocks, experts in order; padding at the
++            # tail), which is the layout the hybrid's fori_loop(num_static_block, sum(conditions)) needs.
++            # num_static_block=0: no block is run unconditionally, the default (N - E) would keep most padding blocks.
++            hybrid_kwargs = dict(
++                implementation=MoECTEImplementation.shard_on_i_hybrid,
++                conditions=conditions.to(torch.int32),
++                num_static_block=0,
++            )
++        else:
++            hybrid_kwargs = dict(implementation=MoECTEImplementation.shard_on_i)
+         return NF.moe_cte(
+-            implementation=MoECTEImplementation.shard_on_i,
++            **hybrid_kwargs,
+             hidden_states=x,
+             expert_affinities_masked=masked,
+             gate_up_proj_weight=self.gate_up_proj_weight.unsqueeze(2),

@@ -1,0 +1,579 @@
+diff --git a/src/nkilib_src/nkilib/core/moe/moe_cte/bwmm_shard_on_I.py b/src/nkilib_src/nkilib/core/moe/moe_cte/bwmm_shard_on_I.py
+index fc6e5e0..56f63bf 100644
+--- a/src/nkilib_src/nkilib/core/moe/moe_cte/bwmm_shard_on_I.py
++++ b/src/nkilib_src/nkilib/core/moe/moe_cte/bwmm_shard_on_I.py
+@@ -494,6 +494,9 @@ def blockwise_mm_baseline_shard_intermediate_hybrid(
+     up_clamp_lower_limit: float | None = None,
+     up_clamp_upper_limit: float | None = None,
+     accumulation_dtype: nl.DType | None = None,
++    skip_gate_proj: bool = False,
++    expert_output_norm_scale: nl.NkiTensor | None = None,
++    expert_output_norm_eps: float = 1e-12,
+ ):
+     """
+     Blockwise matrix multiplication kernel for MoE with hybrid static/dynamic loop control.
+@@ -548,6 +551,12 @@ def blockwise_mm_baseline_shard_intermediate_hybrid(
+         up_clamp_lower_limit (float, optional): Lower clamp limit for up projection.
+         accumulation_dtype (nki.dtype, optional): Data type of the on-chip per-block partial output and cross-shard reduction.
+             The output tensor is always allocated in hidden_states.dtype. Defaults to the dtype of hidden_states when None.
++        skip_gate_proj (bool): Skip the gate projection and compute only the up projection (default: False), as in
++            blockwise_mm_baseline_shard_intermediate. gate_up_proj_weight may then be the padded [E, H, 2, I_TP]
++            or the compact up-only [E, H, 1, I_TP] / [E, H, I_TP] layout (per-channel scale [E, 1, I_TP]).
++        expert_output_norm_scale (nl.tensor, optional): [E, H] fp32 per-expert output RMSNorm scale, as in
++            blockwise_mm_baseline_shard_intermediate. Requires POST_SCALE or NO_SCALE affinity scaling.
++        expert_output_norm_eps (float): Epsilon of the expert output RMSNorm (default: 1e-12).
+ 
+     Returns:
+         output (nl.tensor): [T+1, H], Output hidden states on HBM.
+@@ -649,6 +658,32 @@ def blockwise_mm_baseline_shard_intermediate_hybrid(
+     dims = DimensionSizes(T=T, H=H, B=B, E=E, N=N, I_TP=_I_TP)
+     dims.derive_all_dims()
+ 
++    # Compact up-only gate/up layout and expert output norm: same checks as blockwise_mm_baseline_shard_intermediate.
++    if len(gate_up_proj_weight.shape) == 3:
++        kernel_assert(
++            skip_gate_proj,
++            f"3D gate_up_proj_weight {gate_up_proj_weight.shape} (compact up-only layout) requires skip_gate_proj=True",
++        )
++        gate_up_proj_weight = gate_up_proj_weight.reshape(
++            (gate_up_proj_weight.shape[0], gate_up_proj_weight.shape[1], 1, gate_up_proj_weight.shape[2])
++        )
++    gate_up_n_slots = gate_up_proj_weight.shape[2]
++    kernel_assert(
++        gate_up_n_slots == 2 or (gate_up_n_slots == 1 and skip_gate_proj),
++        f"gate_up_proj_weight must be [E, H, 2, I_TP], or [E, H, 1, I_TP] with skip_gate_proj=True "
++        f"({gate_up_proj_weight.shape=}, {skip_gate_proj=})",
++    )
++    if expert_output_norm_scale != None:
++        kernel_assert(
++            expert_affinities_scaling_mode == ExpertAffinityScaleMode.POST_SCALE
++            or expert_affinities_scaling_mode == ExpertAffinityScaleMode.NO_SCALE,
++            f"expert_output_norm_scale requires POST_SCALE or NO_SCALE affinity scaling ({expert_affinities_scaling_mode=})",
++        )
++        kernel_assert(
++            tuple(expert_output_norm_scale.shape) == (E, H),
++            f"expert_output_norm_scale must be [E, H]=[{E}, {H}], got {expert_output_norm_scale.shape}",
++        )
++
+     inps = InputTensors(
+         hidden_states=hidden_states,
+         gate_up_proj_weight=gate_up_proj_weight,
+@@ -660,6 +695,7 @@ def blockwise_mm_baseline_shard_intermediate_hybrid(
+         token_position_to_id=token_position_to_id,
+         block_to_expert=block_to_expert,
+         expert_affinities_masked=expert_affinities_masked,
++        expert_output_norm_scale=expert_output_norm_scale,
+     )
+ 
+     configs = Configs(
+@@ -673,16 +709,20 @@ def blockwise_mm_baseline_shard_intermediate_hybrid(
+         linear_bias=(gate_and_up_proj_bias != None and down_proj_bias != None),
+         activation_function=activation_function,
+         is_quant=(gate_up_proj_scale != None and down_proj_scale != None),
+-        fuse_gate_and_up_load=(dims.H * dims.I_TP_sharded <= FUSE_GATE_WEIGHT_SIZE),
++        fuse_gate_and_up_load=(dims.H * dims.I_TP_sharded <= FUSE_GATE_WEIGHT_SIZE) and not skip_gate_proj,
+         gate_clamp_upper_limit=gate_clamp_upper_limit,
+         gate_clamp_lower_limit=gate_clamp_lower_limit,
+         up_clamp_lower_limit=up_clamp_lower_limit,
+         up_clamp_upper_limit=up_clamp_upper_limit,
++        skip_gate_proj=skip_gate_proj,
+         # Hybrid kernel only supports per-channel weight quant (no per-tensor / block / activation rescale).
+         quant_activation_mode=ActivationQuantMode.NONE,
+         quant_is_per_tensor=False,
+         is_block_quant=False,
+         accumulation_dtype=accumulation_dtype if accumulation_dtype is not None else hidden_states.dtype,
++        gate_up_n_slots=gate_up_n_slots,
++        expert_output_norm=expert_output_norm_scale != None,
++        expert_output_norm_eps=expert_output_norm_eps,
+     )
+ 
+     check_blockwise_mm_shard_I_kernel_compatibility(dims, configs)
+diff --git a/src/nkilib_src/nkilib/core/moe/moe_cte/moe_cte.py b/src/nkilib_src/nkilib/core/moe/moe_cte/moe_cte.py
+index c7bdec9..c9e762a 100644
+--- a/src/nkilib_src/nkilib/core/moe/moe_cte/moe_cte.py
++++ b/src/nkilib_src/nkilib/core/moe/moe_cte/moe_cte.py
+@@ -389,10 +389,10 @@ def moe_cte(
+             For shard_on_i_hybrid and shard_on_i_dropping it only sets the on-chip partial and reduction dtype.
+             Defaults to the dtype of hidden_states when None.
+         skip_gate_proj (bool): Skip the gate projection and compute only the up projection (default: False).
+-            Forwarded to shard_on_i only, where gate_up_proj_weight may also use the compact up-only
++            Forwarded to shard_on_i and shard_on_i_hybrid, where gate_up_proj_weight may also use the compact up-only
+             [E, H, 1, I_TP] / [E, H, I_TP] layout (per-channel scale [E, 1, I_TP]). Ignored by other implementations.
+         expert_output_norm_scale (nl.NkiTensor, optional): [E, H] fp32 per-expert scale of an RMSNorm over H applied
+-            to each expert's down projection output before affinity scaling and accumulation. shard_on_i only;
++            to each expert's down projection output before affinity scaling and accumulation. shard_on_i / shard_on_i_hybrid;
+             requires POST_SCALE or NO_SCALE and expert_affinity_multiply_on_I=False.
+         expert_output_norm_eps (float): Epsilon of the expert output RMSNorm (default: 1e-12).
+ 
+@@ -438,8 +438,10 @@ def moe_cte(
+             down_proj_scale = quant_cfg.down_proj_scale
+ 
+     kernel_assert(
+-        expert_output_norm_scale == None or sharding_spec.implementation == MoECTEImplementation.shard_on_i,
+-        f"expert_output_norm_scale is only supported by shard_on_i ({sharding_spec.implementation=})",
++        expert_output_norm_scale == None
++        or sharding_spec.implementation == MoECTEImplementation.shard_on_i
++        or sharding_spec.implementation == MoECTEImplementation.shard_on_i_hybrid,
++        f"expert_output_norm_scale is only supported by shard_on_i and shard_on_i_hybrid ({sharding_spec.implementation=})",
+     )
+ 
+     if sharding_spec.implementation == MoECTEImplementation.shard_on_block:
+@@ -559,6 +561,9 @@ def moe_cte(
+             up_clamp_lower_limit=up_clamp_lower_limit,
+             up_clamp_upper_limit=up_clamp_upper_limit,
+             accumulation_dtype=accumulation_dtype,
++            skip_gate_proj=skip_gate_proj,
++            expert_output_norm_scale=expert_output_norm_scale,
++            expert_output_norm_eps=expert_output_norm_eps,
+         )
+ 
+     elif sharding_spec.implementation == MoECTEImplementation.shard_on_i_dropping:
+diff --git a/test/integration/nkilib/core/moe/moe_cte/test_moe_cte.py b/test/integration/nkilib/core/moe/moe_cte/test_moe_cte.py
+index e556318..57efdc6 100644
+--- a/test/integration/nkilib/core/moe/moe_cte/test_moe_cte.py
++++ b/test/integration/nkilib/core/moe/moe_cte/test_moe_cte.py
+@@ -27,9 +27,15 @@ from nkilib.core.utils.kernel_helpers import div_ceil
+ from test.integration.nkilib.core.moe.moe_cte.test_moe_cte_common import (
+     BWMMFunc,
+     generate_moe_cte_inputs,
++    generate_hybrid_ab_inputs,
++    get_n_blocks,
+     moe_cte_kernel_wrapper,
+     moe_cte_output_tensors,
++    moe_cte_hybrid_ab_kernel_wrapper,
++    moe_cte_hybrid_ab_torch_wrapper,
+     moe_cte_torch_wrapper,
++    hybrid_ab_comparator,
++    hybrid_ab_output_tensors,
+ )
+ 
+ try:
+@@ -1000,3 +1006,95 @@ class TestMoeBwmmSkipGateProjCompactNorm:
+             # Normalized outputs are O(1); a small absolute floor absorbs bf16 rounding near zero.
+             atol=1e-2 if norm else 1e-5,
+         )
++
++
++# Static block count N of the production mapping (build_blockwise_mapping: T * min(K, E_L) slots, B=256, 4 local
++# experts): 19 at T=1024, 67 at T=4096. The top-2 bound of the generic tests: 11 at T=1024, 35 at T=4096.
++_N_ERGO_1024 = get_n_blocks(1024, 4, 4, 256)
++_N_ERGO_4096 = get_n_blocks(4096, 4, 4, 256)
++_N_TOP2_1024 = get_n_blocks(1024, 2, 4, 256)
++_N_TOP2_4096 = get_n_blocks(4096, 2, 4, 256)
++
++# tokens, hidden, intermediate, expert, block_size, n_blocks, routing, num_static_block, quantize, norm
++HYBRID_AB_PARAMS = [
++    # Expert 1 gets no token (zero blocks); 9 live of 11.
++    pytest.param(1024, 1024, 512, 4, 256, _N_TOP2_1024, "empty_expert", 0, None, True, id="empty-expert-T1024"),
++    # Expert 0: 4 full blocks, expert 1: 3 tokens, expert 2: 256 + 44 tokens, expert 3: none; 7 live of 11.
++    pytest.param(1024, 1024, 512, 4, 256, _N_TOP2_1024, "skewed", 0, None, True, id="skewed-T1024"),
++    pytest.param(1024, 1024, 512, 4, 256, _N_TOP2_1024, "skewed", 3, None, False, id="skewed-static3-nonorm-T1024"),
++    # No token for any local expert: dynamic trip count 0, output must stay all zeros.
++    pytest.param(1024, 1024, 512, 4, 256, _N_TOP2_1024, "all_empty", 0, None, True, id="all-empty-T1024"),
++    # Ergo routing (8 of 256 experts): ~32 tokens per local expert, 4 live of 19 blocks.
++    pytest.param(1024, 1024, 512, 4, 256, _N_ERGO_1024, "ergo", 0, None, True, id="ergo-routing-T1024"),
++    # T=4096
++    pytest.param(4096, 1024, 512, 4, 256, _N_ERGO_4096, "ergo", 0, None, True, id="ergo-routing-T4096"),
++    pytest.param(4096, 1024, 512, 4, 256, _N_TOP2_4096, "skewed", 0, None, True, id="skewed-T4096"),
++    pytest.param(4096, 1024, 512, 4, 256, _N_TOP2_4096, "empty_expert", 0, None, True, id="empty-expert-T4096"),
++    # Ergo per-rank shape: H=8192, I=4096 compact up-only fp8 + per-row scales, output RMSNorm, 4 local experts.
++    pytest.param(1024, 8192, 4096, 4, 256, _N_ERGO_1024, "ergo", 0, nl.float8_e4m3, True, id="ergo-shape-fp8-T1024"),
++    pytest.param(4096, 8192, 4096, 4, 256, _N_ERGO_4096, "ergo", 0, nl.float8_e4m3, True, id="ergo-shape-fp8-T4096"),
++]
++
++
++class TestMoeBwmmShardIHybridMatchesStatic:
++    """shard_on_I_hybrid (padding blocks skipped by its dynamic loop) vs the shard_on_I static block loop.
++
++    Both run in one program on the same inputs: the Ergo call (skip_token, skip_gate_proj, compact up-only weights,
++    SquaredReLU, POST_SCALE, LNC=2) with the production block layout and conditions [N]. Each output is checked
++    against the torch reference and the two must be bit-identical.
++    """
++
++    @pytest.mark.parametrize(
++        "tokens, hidden, intermediate, expert, block_size, n_blocks, routing, num_static_block, quantize, norm",
++        HYBRID_AB_PARAMS,
++    )
++    def test_bwmm_shard_I_hybrid_matches_static(
++        self,
++        test_manager: Orchestrator,
++        collector: IMetricsCollector,
++        tokens: int,
++        hidden: int,
++        intermediate: int,
++        expert: int,
++        block_size: int,
++        n_blocks: int,
++        routing: str,
++        num_static_block: int,
++        quantize,
++        norm: bool,
++        platform_target: Platforms,
++    ):
++        def input_generator(test_config):
++            return generate_hybrid_ab_inputs(
++                tokens=tokens,
++                hidden=hidden,
++                intermediate=intermediate,
++                expert=expert,
++                block_size=block_size,
++                n_blocks=n_blocks,
++                routing=routing,
++                num_static_block=num_static_block,
++                quantize=quantize,
++                expert_output_norm=norm,
++            )
++
++        def output_tensors(kernel_input):
++            return hybrid_ab_output_tensors(tokens=tokens, hidden=hidden)
++
++        rtol, atol = 2e-2, (1e-2 if norm else 1e-5)
++        framework = UnitTestFramework(
++            test_manager=test_manager,
++            kernel_entry=moe_cte_hybrid_ab_kernel_wrapper,
++            torch_ref=torch_ref_wrapper(moe_cte_hybrid_ab_torch_wrapper),
++            kernel_input_generator=input_generator,
++            output_tensor_descriptor=output_tensors,
++            check_unused_params=True,
++            collector=collector,
++        )
++        framework.run_test(
++            test_config=None,
++            compiler_args=CompilerArgs(logical_nc_config=2, platform_target=platform_target),
++            rtol=rtol,
++            atol=atol,
++            custom_comparator=hybrid_ab_comparator(tokens=tokens, hidden=hidden, rtol=rtol, atol=atol),
++        )
+diff --git a/test/integration/nkilib/core/moe/moe_cte/test_moe_cte_common.py b/test/integration/nkilib/core/moe/moe_cte/test_moe_cte_common.py
+index 82b8c46..22da1e1 100644
+--- a/test/integration/nkilib/core/moe/moe_cte/test_moe_cte_common.py
++++ b/test/integration/nkilib/core/moe/moe_cte/test_moe_cte_common.py
+@@ -44,7 +44,7 @@ from nkilib.experimental.moe.moe_cte.bwmm_shard_on_block_v2 import (
+ )
+ from typing_extensions import override
+ 
+-from test.utils.common_dataclasses import CustomValidator
++from test.utils.common_dataclasses import CustomValidator, CustomValidatorWithOutputTensorData
+ from test.utils.mx_utils import is_mx_quantize
+ 
+ # Constants
+@@ -701,6 +701,9 @@ def moe_cte_kernel_wrapper(
+             gate_clamp_lower_limit=gate_clamp_lower_limit,
+             up_clamp_lower_limit=up_clamp_lower_limit,
+             up_clamp_upper_limit=up_clamp_upper_limit,
++            skip_gate_proj=skip_gate_proj,
++            expert_output_norm_scale=expert_output_norm_scale,
++            expert_output_norm_eps=expert_output_norm_eps,
+         )
+     elif bwmm_func == BWMMFunc.SHARD_ON_INTERMEDIATE_DROPPING:
+         return blockwise_mm_shard_intermediate_dropping(
+@@ -1182,6 +1185,309 @@ def moe_cte_output_tensors(
+         return {"output": np.zeros(output_shape, dtype=dtype)}
+ 
+ 
++# =============================================================================
++# Hybrid A/B: shard_on_I static block loop vs shard_on_I_hybrid (padding blocks skipped at run time)
++# =============================================================================
++
++
++def hybrid_ab_token_experts(tokens: int, expert: int, routing: str, top_k: int = 2) -> np.ndarray:
++    """[T, E] bool routing for the hybrid A/B tests (seeded, deterministic).
++
++    routing:
++        "empty_expert": every token picks top_k distinct experts among all but expert 1 (expert 1 gets no token).
++        "skewed": expert 0 gets every token (T / B full blocks), expert 1 three tokens, expert 2 the first 300
++            tokens (two blocks at B=256, the second one 44 tokens), every other expert none.
++        "ergo": every token picks each local expert independently with p = 8/256 (Ergo: top-8 of 256 global
++            experts), i.e. ~T/32 tokens per local expert.
++        "all_empty": no token routed to any local expert (every block is padding, dynamic trip count 0).
++    """
++    rng = np.random.default_rng(1234)
++    mask = np.zeros((tokens, expert), dtype=bool)
++    if routing == "empty_expert":
++        candidates = [e for e in range(expert) if e != 1]
++        k = min(top_k, len(candidates))
++        for t in range(tokens):
++            mask[t, rng.choice(candidates, size=k, replace=False)] = True
++    elif routing == "skewed":
++        mask[:, 0] = True
++        mask[[0, tokens // 2, tokens - 1], 1] = True
++        mask[: min(300, tokens), 2 % expert] = True
++    elif routing == "ergo":
++        mask = rng.random((tokens, expert)) < (8.0 / 256.0)
++    elif routing == "all_empty":
++        pass
++    else:
++        raise ValueError(f"unknown routing {routing}")
++    return mask
++
++
++def hybrid_ab_mapping(token_experts: np.ndarray, block_size: int, n_blocks: int):
++    """Production-style blockwise mapping (as vllm_neuron build_blockwise_mapping, skip_token).
++
++    Each expert e gets ceil(n_e / B) consecutive dense blocks, experts in order, so every live block comes before
++    every padding block; the n_blocks - sum(...) padding blocks are at the tail, all slots -1, mapped to the last
++    expert. Returns token_position_to_id [N * B] int32, block_to_expert [N] int32 and conditions [N] int32
++    (1 = block has a token), the layout the hybrid kernel needs (it runs blocks num_static_block..sum(conditions)-1
++    in its dynamic loop, so live blocks must be contiguous from block 0).
++    """
++    T, E = token_experts.shape
++    token_lists = [np.nonzero(token_experts[:, e])[0].astype(np.int32) for e in range(E)]
++    real_blocks = [math.ceil(len(ids) / block_size) for ids in token_lists]
++    assert sum(real_blocks) <= n_blocks, f"n_blocks={n_blocks} < live blocks {sum(real_blocks)}"
++    token_position_to_id = np.full((n_blocks * block_size,), -1, dtype=np.int32)
++    block_to_expert = np.full((n_blocks,), E - 1, dtype=np.int32)
++    block = 0
++    for e in range(E):
++        ids = token_lists[e]
++        token_position_to_id[block * block_size : block * block_size + len(ids)] = ids
++        block_to_expert[block : block + real_blocks[e]] = e
++        block += real_blocks[e]
++    conditions = (token_position_to_id.reshape(n_blocks, block_size) >= 0).any(axis=1).astype(np.int32)
++    return token_position_to_id, block_to_expert, conditions
++
++
++def generate_hybrid_ab_inputs(
++    tokens: int,
++    hidden: int,
++    intermediate: int,
++    expert: int,
++    block_size: int,
++    n_blocks: int,
++    routing: str,
++    num_static_block: int = 0,
++    quantize=None,
++    expert_output_norm: bool = True,
++    activation_function: ActFnType = ActFnType.SquaredReLU,
++    expert_affinities_scaling_mode: ExpertAffinityScaleMode = ExpertAffinityScaleMode.POST_SCALE,
++):
++    """Inputs for moe_cte_hybrid_ab_kernel_wrapper: the Ergo shard_on_I call (skip_token, skip_gate_proj, compact
++    up-only weights, optional fp8 per-row weight scales without activation scales, optional per-expert output norm)
++    with an explicit routing and the production block layout."""
++    top_k = 2
++    base = generate_moe_cte_inputs(
++        bwmm_func_enum=BWMMFunc.SHARD_ON_INTERMEDIATE,
++        tokens=tokens,
++        hidden=hidden,
++        intermediate=intermediate,
++        expert=expert,
++        block_size=block_size,
++        top_k=top_k,
++        dtype=nl.bfloat16,
++        skip=1,
++        bias=False,
++        training=False,
++        quantize=quantize,
++        activation_function=activation_function,
++        expert_affinities_scaling_mode=expert_affinities_scaling_mode,
++        expert_affinity_multiply_on_I=False,
++        skip_gate_proj=True,
++        compact_gate_up=True,
++        expert_output_norm=expert_output_norm,
++    )
++    token_experts = hybrid_ab_token_experts(tokens, expert, routing, top_k=top_k)
++    token_position_to_id, block_to_expert, conditions = hybrid_ab_mapping(token_experts, block_size, n_blocks)
++    assert num_static_block <= int(conditions.sum()), "num_static_block must not exceed the live block count"
++    rng = np.random.default_rng(4321)
++    affinities = (rng.random((tokens, expert)) * token_experts).astype(nl.bfloat16)
++
++    inputs = {
++        "hidden_states": base["hidden_states"],
++        "expert_affinities_masked": np.ascontiguousarray(affinities.reshape(-1, 1)),
++        "gate_up_proj_weight": base["gate_up_proj_weight"],
++        "down_proj_weight": base["down_proj_weight"],
++        "token_position_to_id": token_position_to_id,
++        "block_to_expert": block_to_expert,
++        "conditions": conditions,
++        "num_static_block": num_static_block,
++        "block_size": block_size,
++        "lnc_degree": 2,
++        "activation_function": activation_function,
++        "skip_dma": base["skip_dma"],
++        "compute_dtype": base["compute_dtype"],
++        # Always accumulate: a token can be routed to several local experts.
++        "is_tensor_update_accumulating": True,
++        "expert_affinities_scaling_mode": expert_affinities_scaling_mode,
++        "top_k": top_k,
++        "skip_gate_proj": True,
++    }
++    # Weight scales only (as in Ergo): the hybrid kernel has no activation (hidden) scales.
++    for key in ("gate_up_proj_scale", "down_proj_scale", "expert_output_norm_scale", "expert_output_norm_eps"):
++        if key in base:
++            inputs[key] = base[key]
++    return inputs
++
++
++def moe_cte_hybrid_ab_kernel_wrapper(
++    hidden_states,
++    expert_affinities_masked,
++    gate_up_proj_weight,
++    down_proj_weight,
++    token_position_to_id,
++    block_to_expert,
++    conditions,
++    block_size: int,
++    num_static_block: int = 0,
++    lnc_degree: int = 2,
++    gate_up_proj_scale=None,
++    down_proj_scale=None,
++    activation_function: ActFnType = ActFnType.SiLU,
++    skip_dma: SkipMode = _DEFAULT_SKIP_MODE,
++    compute_dtype=nl.bfloat16,
++    is_tensor_update_accumulating: bool = True,
++    expert_affinities_scaling_mode: ExpertAffinityScaleMode = ExpertAffinityScaleMode.POST_SCALE,
++    top_k: int = 1,
++    skip_gate_proj: bool = False,
++    expert_output_norm_scale=None,
++    expert_output_norm_eps: float = 1e-12,
++):
++    """One program running, on the same inputs, the shard_on_I static block loop (output_static) and the hybrid
++    kernel (output). The validator compares the two bit for bit."""
++    _ = lnc_degree, top_k
++    output_static = blockwise_mm_baseline_shard_intermediate(
++        hidden_states=hidden_states,
++        expert_affinities_masked=expert_affinities_masked,
++        gate_up_proj_weight=gate_up_proj_weight,
++        down_proj_weight=down_proj_weight,
++        block_size=block_size,
++        token_position_to_id=token_position_to_id,
++        block_to_expert=block_to_expert,
++        gate_up_proj_scale=gate_up_proj_scale,
++        down_proj_scale=down_proj_scale,
++        activation_function=activation_function,
++        skip_dma=skip_dma,
++        compute_dtype=compute_dtype,
++        is_tensor_update_accumulating=is_tensor_update_accumulating,
++        expert_affinities_scaling_mode=expert_affinities_scaling_mode,
++        skip_gate_proj=skip_gate_proj,
++        expert_output_norm_scale=expert_output_norm_scale,
++        expert_output_norm_eps=expert_output_norm_eps,
++    )
++    output = blockwise_mm_baseline_shard_intermediate_hybrid(
++        conditions=conditions,
++        hidden_states=hidden_states,
++        expert_affinities_masked=expert_affinities_masked,
++        gate_up_proj_weight=gate_up_proj_weight,
++        down_proj_weight=down_proj_weight,
++        block_size=block_size,
++        token_position_to_id=token_position_to_id,
++        block_to_expert=block_to_expert,
++        num_static_block=num_static_block,
++        gate_up_proj_scale=gate_up_proj_scale,
++        down_proj_scale=down_proj_scale,
++        activation_function=activation_function,
++        skip_dma=skip_dma,
++        compute_dtype=compute_dtype,
++        is_tensor_update_accumulating=is_tensor_update_accumulating,
++        expert_affinities_scaling_mode=expert_affinities_scaling_mode,
++        skip_gate_proj=skip_gate_proj,
++        expert_output_norm_scale=expert_output_norm_scale,
++        expert_output_norm_eps=expert_output_norm_eps,
++    )
++    return output, output_static
++
++
++def moe_cte_hybrid_ab_torch_wrapper(
++    hidden_states,
++    expert_affinities_masked,
++    gate_up_proj_weight,
++    down_proj_weight,
++    token_position_to_id,
++    block_to_expert,
++    conditions,
++    block_size: int,
++    num_static_block: int = 0,
++    lnc_degree: int = 2,
++    gate_up_proj_scale=None,
++    down_proj_scale=None,
++    activation_function: ActFnType = ActFnType.SiLU,
++    skip_dma: SkipMode = _DEFAULT_SKIP_MODE,
++    compute_dtype=None,
++    is_tensor_update_accumulating: bool = True,
++    expert_affinities_scaling_mode: ExpertAffinityScaleMode = ExpertAffinityScaleMode.POST_SCALE,
++    top_k: int = 1,
++    skip_gate_proj: bool = False,
++    expert_output_norm_scale=None,
++    expert_output_norm_eps: float = 1e-12,
++) -> dict:
++    """Torch reference matching moe_cte_hybrid_ab_kernel_wrapper: the same golden for both outputs (padding blocks
++    contribute nothing, so the shard_on_I reference is also the hybrid's)."""
++    golden = moe_cte_torch_wrapper(
++        hidden_states=hidden_states,
++        expert_affinities_masked=expert_affinities_masked,
++        gate_up_proj_weight=gate_up_proj_weight,
++        down_proj_weight=down_proj_weight,
++        token_position_to_id=token_position_to_id,
++        block_to_expert=block_to_expert,
++        block_size=block_size,
++        bwmm_func=BWMMFunc.SHARD_ON_INTERMEDIATE,
++        lnc_degree=lnc_degree,
++        conditions=conditions,
++        num_static_block=num_static_block,
++        gate_up_proj_scale=gate_up_proj_scale,
++        down_proj_scale=down_proj_scale,
++        activation_function=activation_function,
++        skip_dma=skip_dma,
++        compute_dtype=compute_dtype,
++        is_tensor_update_accumulating=is_tensor_update_accumulating,
++        expert_affinities_scaling_mode=expert_affinities_scaling_mode,
++        top_k=top_k,
++        skip_gate_proj=skip_gate_proj,
++        expert_output_norm_scale=expert_output_norm_scale,
++        expert_output_norm_eps=expert_output_norm_eps,
++    )["output"]
++    return {"output": golden, "output_static": golden}
++
++
++def hybrid_ab_output_tensors(tokens: int, hidden: int) -> dict:
++    """Output placeholders, in the return order of moe_cte_hybrid_ab_kernel_wrapper (skip_token: [T, H])."""
++    return {
++        "output": np.zeros((tokens, hidden), dtype=nl.bfloat16),
++        "output_static": np.zeros((tokens, hidden), dtype=nl.bfloat16),
++    }
++
++
++def hybrid_ab_comparator(tokens: int, hidden: int, rtol: float, atol: float):
++    """custom_comparator for the A/B test.
++
++    Each output is checked against the torch golden with (rtol, atol), and the two outputs must be bit-identical
++    (raw bf16 bytes; this also tells -0.0 from +0.0). The validators run one after the other in an unspecified
++    order, so each stores its bytes and the second one does the bitwise comparison.
++    """
++    from test.utils.comparators import maxAllClose
++
++    seen_bytes: dict[str, bytes] = {}
++
++    def comparator(golden_dict, output_tensors):
++        def make_validator(name):
++            class HybridABValidator(CustomValidator):
++                @override
++                def validate(self, inference_output: npt.NDArray[Any]) -> bool:
++                    raw = bytes(inference_output)
++                    actual = np.frombuffer(raw, dtype=ml_dtypes.bfloat16).reshape(tokens, hidden).astype(np.float32)
++                    golden = np.asarray(golden_dict[name], dtype=np.float32).reshape(tokens, hidden)
++                    passed = maxAllClose(actual, golden, rtol=rtol, atol=atol, verbose=1, logfile=self.logfile)
++                    if not passed:
++                        self._print_with_log(f"{name}: mismatch vs torch golden (rtol={rtol}, atol={atol})")
++                    seen_bytes[name] = raw
++                    other = "output_static" if name == "output" else "output"
++                    if other in seen_bytes:
++                        hyb = np.frombuffer(seen_bytes["output"], dtype=np.uint16)
++                        sta = np.frombuffer(seen_bytes["output_static"], dtype=np.uint16)
++                        n_diff = int(np.count_nonzero(hyb != sta))
++                        self._print_with_log(f"hybrid vs static: {n_diff} of {hyb.size} bf16 elements differ (must be 0)")
++                        passed = passed and n_diff == 0
++                    return passed
++
++            return HybridABValidator
++
++        return {
++            name: CustomValidatorWithOutputTensorData(validator=make_validator(name), output_ndarray=output_tensors[name])
++            for name in ("output", "output_static")
++        }
++
++    return comparator
++
++
+ # =============================================================================
+ # Unified moe_cte() entry point wrappers for UnitTestFramework
+ # =============================================================================
