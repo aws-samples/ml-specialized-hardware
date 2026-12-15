@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 """CPU-only tests: chat template, parsers (non-streaming + streaming).
 
 Run:  PYTHONPATH=/path/to/ergo-trn2/serving/ergo_vllm_plugin VLLM_PLUGINS=ergo \

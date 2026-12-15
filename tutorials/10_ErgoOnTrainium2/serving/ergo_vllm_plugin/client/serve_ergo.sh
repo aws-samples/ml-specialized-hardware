@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # Skeleton `vllm serve` for Ergo on trn2.48xlarge (localhost only). NOT validated:
 # the model port (the model port) owns the neuron_config values marked TODO.
 # Shape taken from gpt_oss/120b/mxfp4/multinode_DI/run_decode.sh (TP x DP, EP over all

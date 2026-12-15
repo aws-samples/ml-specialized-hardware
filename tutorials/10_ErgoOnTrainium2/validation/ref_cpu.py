@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 """Independent CPU fp32 reference of Ergo (FP8 ckpt dequantized) for the first N layers.
 Usage: python ref_cpu.py CKPT_DIR NLAYERS OUT.pt
 Dumps per-layer fp32 residual and last-position logprobs after each depth k (norm+lm_head)."""

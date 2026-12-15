@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 """Ergo FP8 -> per-rank weights (TPxDP, EP = TP*DP), CPU only, streaming.
 
   plan:     python ergo_rank_loader.py plan  --tp 16 --dp 4 [--layout compact|padded|dual]

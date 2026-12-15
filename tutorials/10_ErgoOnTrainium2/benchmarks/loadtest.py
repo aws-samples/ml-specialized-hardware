@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 """Concurrent streaming load test for the Ergo OpenAI endpoint (localhost).
 
   python loadtest.py [--base-url http://127.0.0.1:8000/v1] [--model ergo-1]

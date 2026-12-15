@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 """Ergo chat-protocol control tokens (ids resolved from the tokenizer vocab)."""
 
 INTERACTION_START = "<ctrl0>"   # after the role label: `Assistant<ctrl0>`

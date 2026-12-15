@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # usage: apply_patches.sh WORK_DIR   (clones upstream at the base commits and applies the patches)
 set -euo pipefail
 W=$(readlink -f "${1:?work dir}"); R=$(cd "$(dirname "$0")/.." && pwd); mkdir -p "$W"; cd "$W"

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 """Stream ONE long generation and record decode speed per 1K-token window.
 
   python longgen.py [N=20000] [PROMPT] [--base-url http://127.0.0.1:8000/v1]

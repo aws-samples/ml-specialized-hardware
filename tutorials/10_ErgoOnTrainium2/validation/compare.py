@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 import sys, torch
 ref = torch.load("./ref4.pt")
 for k in map(int, sys.argv[1:]):

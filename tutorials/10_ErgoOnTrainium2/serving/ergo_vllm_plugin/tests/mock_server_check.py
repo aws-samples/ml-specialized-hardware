@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 """Run smoke_client.py against a canned localhost-only mock server (no model)."""
 import json, subprocess, sys, threading, time, os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

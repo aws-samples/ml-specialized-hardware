@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 """Optional: merge the routed and shared TP all-reduces in Ergo decode into one (enable with ERGO_AR_MERGE=1).
 Usage: python -I apply_ar_merge.py PATH/TO/vllm_neuron/model/ergo/model.py   (works with or without patch 0003)."""
 import sys, shutil

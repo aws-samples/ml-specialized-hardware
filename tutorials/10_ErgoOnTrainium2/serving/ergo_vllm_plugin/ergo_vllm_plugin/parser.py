@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 """Ergo reasoning + tool-call parser for vLLM 0.32's ParserEngine.
 
 An Ergo assistant turn, after the `<ctrl0><ctrl1>` opening of the prompt:

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 """Single-file plugin for `--tool-parser-plugin` / `--reasoning-parser-plugin`.
 
 Needs the plugin dir on PYTHONPATH (or sys.path edit below). Prefer the

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 import os, sys
 sys.path.insert(0, os.environ.get("ERGO_PLUGIN_DIR", "/path/to/ergo-trn2/serving/ergo_vllm_plugin"))
 import ergo_vllm_plugin; ergo_vllm_plugin.register()

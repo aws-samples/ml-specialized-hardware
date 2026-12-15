@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # Standalone fp32 reference of first 4 Ergo layers. Usage: golden.py OUTDIR [emu]
 import sys, os, json, time, math, torch
 import torch.nn.functional as F

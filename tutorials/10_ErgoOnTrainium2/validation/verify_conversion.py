@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 """Whole-model check of the Ergo MXFP4 -> FP8 conversion.
 
 Usage: python -I verify_conversion.py SRC DST [--shards 0,5,9] [--workers 2] [--expert-stride N] [--json OUT]

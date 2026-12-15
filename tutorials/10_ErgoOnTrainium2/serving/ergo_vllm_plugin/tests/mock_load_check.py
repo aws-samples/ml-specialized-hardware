@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 import os, subprocess, sys, threading
 sys.argv = [sys.argv[0]]
 sys.path.insert(0, os.path.dirname(__file__))

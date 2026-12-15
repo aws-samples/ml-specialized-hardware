@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 import json, urllib.request, torch
 def gen(ids, n):
     b={"model":"ergo-1","prompt":ids,"max_tokens":n,"temperature":0,"return_token_ids":True,"skip_special_tokens":False}

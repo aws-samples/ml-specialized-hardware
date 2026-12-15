@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 import json, time, threading, urllib.request, random, sys
 random.seed(5)
 def one(n_prompt, n_out, res, idx):

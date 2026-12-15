@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # VALIDATED config (v0.1): TP64 + EP64, LNC=2, max-model-len 8192, 4 sequences, single 1024-token prefill bucket.
 # Cold start about 23 minutes. Set: VENV, MODEL_DIR (from make_model_dir.sh), PATCHED_ROOT (from apply_patches.sh), PLUGIN_DIR, LOG.
 set -euo pipefail

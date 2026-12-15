@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 """Thinking-off, temperature-0 coding agent loop with state-changing tools.
 
 Tools: read_file, write_file, run_tests. The fake repo has utils.py with bugs; run_tests

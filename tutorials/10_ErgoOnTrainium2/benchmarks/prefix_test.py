@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 import json, time, threading, urllib.request, random
 random.seed(7)
 PRE = [random.randint(1000,200000) for _ in range(3000)]

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 import json, urllib.request, sys
 def comp(prompt, n=12):
     r = urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8000/v1/completions", data=json.dumps({"model": "ergo-1", "prompt": prompt, "max_tokens": n, "temperature": 0}).encode(), headers={"Content-Type": "application/json"}), timeout=1800)

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 """Ergo MXFP4 -> Trn2 FP8 (e4m3, max 240) with per-output-row fp32 scale.
 Weight W[e,r,c] = fp4(c) * 2^(blk_exp-127). We store fp8 = fp4 * 2^(blk_exp-row_max_exp) * 32 (max 192)
 and row_scale = 2^(row_max_exp-127)/32, so W ~= fp8 * row_scale. FP8 bytes are written as float8_e4m3fn

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 import json, urllib.request, time
 tools=[{"type":"function","function":{"name":"run_tests","description":"Run the test suite for a package","parameters":{"type":"object","properties":{"package":{"type":"string"}},"required":["package"]}}}]
 def chat(msgs):

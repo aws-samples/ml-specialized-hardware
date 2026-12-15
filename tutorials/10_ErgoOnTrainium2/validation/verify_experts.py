@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 """Targeted check: python -I verify_experts.py SRC DST layer:expert[,layer:expert...]  (down_proj, MXFP4 -> FP8)."""
 import sys, glob, os, torch
 from safetensors import safe_open

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 import json, time, threading, urllib.request, random, sys
 def req(ids, n_out=32, salt=None):
     body = {"model": "ergo-1", "prompt": ids, "max_tokens": n_out, "temperature": 0, "stream": True, "ignore_eos": True}

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # DECODE golden: 600-token prefill + 8 greedy steps through layers 0-3. Usage: EMU=0|1 decode.py OUTDIR
 import sys, os, time, torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

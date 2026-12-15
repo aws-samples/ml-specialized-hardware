@@ -163,4 +163,4 @@ All paths use `$WORK`, a directory on the NVMe.
 - Ergo's strict thinking mode is not ported. Per-request `seed` is accepted and ignored (on-device sampler).
 
 ## License notes
-The patches modify Apache-2.0 projects (`aws-neuron/nki-library`, `vllm-project/vllm-neuron`) and keep their license headers; see `NOTICE.md`. The Ergo weights and tokenizer are under the Amazon Ergo open-weight license on the Hugging Face model card; nothing from the model is redistributed here.
+Code written for this tutorial is MIT-0 (the license of this repository). The patches modify Apache-2.0 projects (`aws-neuron/nki-library`, `vllm-project/vllm-neuron`) and keep their license headers; see `NOTICE.md`. The Ergo weights and tokenizer are under the Amazon Ergo open-weight license on the Hugging Face model card; nothing from the model is redistributed here.

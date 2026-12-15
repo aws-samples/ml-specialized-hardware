@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # preflight_check.sh - read-only pre-deployment checks for Ergo on a fresh trn2.48xlarge.
 # Starts nothing, never opens a device or a port; only reads files, env, process list and sockets.
 #

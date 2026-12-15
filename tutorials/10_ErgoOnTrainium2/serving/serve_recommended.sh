@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # RECOMMENDED config: 32K context, 48 sequences, prefix caching ON, KV concurrency override 48.
 # Set VENV, MODEL_DIR, PATCHED_ROOT (and optionally PLUGIN_DIR). usage: serve_recommended.sh [LOG]
 set -euo pipefail

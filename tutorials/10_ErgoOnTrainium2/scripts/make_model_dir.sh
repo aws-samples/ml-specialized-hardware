@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # usage: make_model_dir.sh FP8_DIR OUT_DIR
 # Symlinks all files from FP8_DIR into OUT_DIR except config.json, which is copied with quantization_config removed.
 set -euo pipefail

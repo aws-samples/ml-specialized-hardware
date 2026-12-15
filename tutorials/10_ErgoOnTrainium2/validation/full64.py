@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # Full 64-layer CPU golden. Usage: EMU=0|1 full64.py OUTROOT   (resumable; checkpoint per layer / per decode step)
 import sys, os, time, json, torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

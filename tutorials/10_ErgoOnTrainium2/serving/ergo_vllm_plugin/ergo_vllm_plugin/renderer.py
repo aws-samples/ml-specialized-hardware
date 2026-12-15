@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 """Renderer that keeps user text from forging control tokens.
 
 The chat template is rendered by the stock HfRenderer, but literal `<ctrlN>`

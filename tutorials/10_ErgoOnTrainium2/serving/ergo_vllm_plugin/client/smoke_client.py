@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 """Ergo coding-demo smoke client for an OpenAI-compatible vLLM endpoint.
 
   python smoke_client.py [--base-url http://127.0.0.1:8000/v1] [--model ergo-1] \

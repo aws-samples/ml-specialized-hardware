@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 """Ergo serving plugin for vLLM 0.32 (no venv edits).
 
 Loaded either as a `vllm.general_plugins` entry point (put this directory on

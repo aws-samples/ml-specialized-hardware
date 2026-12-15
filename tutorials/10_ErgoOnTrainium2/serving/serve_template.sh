@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # TEMPLATE (parameterised, same flags as serve_validated.sh). Only the values in serve_validated.sh are validated.
 # usage: serve_template.sh MAX_MODEL_LEN MAX_SEQS "NUM_SEQS_BUCKETS" "TOKEN_BUCKETS" [LOG]
 #   e.g. serve_template.sh 8192 4 "[4]" "[1024]"

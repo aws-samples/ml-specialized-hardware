@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 """Fallback HF config for model_type=ergo (transformers has none).
 
 Only registered when nothing else (e.g. vllm_neuron.model.ergo.config) did.

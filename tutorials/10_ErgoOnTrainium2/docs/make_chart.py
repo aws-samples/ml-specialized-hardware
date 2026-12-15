@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 """Regenerate the results chart from the measured points below. Needs matplotlib.
 Run: python -I docs/make_chart.py docs/img/ergo_trn2_results.png"""
 import sys

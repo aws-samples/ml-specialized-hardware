@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 import sys, json, torch
 from vllm import LLM, SamplingParams
 TOKENS = [2, 1051, 3874, 5012, 220, 9021, 17, 4410, 872, 31337, 6, 12000]

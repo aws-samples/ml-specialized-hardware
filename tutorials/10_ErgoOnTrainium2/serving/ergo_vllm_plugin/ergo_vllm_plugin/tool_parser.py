@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 from vllm.tool_parsers.tool_strict_level import ToolStrictLevel  # noqa: F401
 
 from .parser import ErgoParserToolAdapter

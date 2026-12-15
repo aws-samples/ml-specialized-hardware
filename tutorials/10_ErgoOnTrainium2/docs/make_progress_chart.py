@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 """Performance progression across measured builds. Needs matplotlib.
 Run: python -I docs/make_progress_chart.py docs/img/ergo_trn2_progress.png"""
 import sys
