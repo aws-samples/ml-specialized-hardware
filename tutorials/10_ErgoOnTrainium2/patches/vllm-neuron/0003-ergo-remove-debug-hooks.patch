@@ -1,0 +1,77 @@
+diff --git a/vllm_neuron/model/ergo/model.py b/vllm_neuron/model/ergo/model.py
+--- a/vllm_neuron/model/ergo/model.py
++++ b/vllm_neuron/model/ergo/model.py
+@@ -45,36 +45,11 @@
+ 
+ logger = logging.getLogger(__name__)
+ 
+-import os as _os
+-if _os.environ.get("ERGO_DEBUG_NKI") == "1":  # debug: surface NKI trace errors hidden by dynamo
+-    import traceback as _tb
+-    import libtorch_neuronx_lite.nki.nki_hop as _hop
+-
+-    _orig_gkc = _hop._get_kernel_config
+-
+-    def _gkc(*a, **k):
+-        try:
+-            return _orig_gkc(*a, **k)
+-        except Exception:
+-            print("ERGO_NKI_TRACE_ERROR\n" + _tb.format_exc(), flush=True)
+-            raise
+-
+-    _hop._get_kernel_config = _gkc
+-
+-
+ MOE_TKG_MAX_TOKENS = 128
+-_ABL = set(filter(None, _os.environ.get('ERGO_ABLATE', '').split(',')))  # profiling-only: moe,shared,router,ar,attn,dense
+ MOE_CTE_MIN_TOKENS = 128
+ MOE_CTE_BLOCK = 256
+ 
+ 
+-def _os_env(k):
+-    import os
+-
+-    return os.environ.get(k)
+-
+-
+-
+ # ----------------------------------------------------------------------------
+ # Numerics helpers (fp32 residual stream)
+ # ----------------------------------------------------------------------------
+@@ -266,7 +241,7 @@
+         )
+ 
+     def _all_reduce(self, out):
+-        if self.world_size > 1 and 'ar' not in _ABL:
++        if self.world_size > 1:
+             out = self.tp_group.all_reduce(out)
+         return out
+ 
+@@ -619,8 +594,6 @@
+         return get_neuron_ep_group().rank_in_group_tensor.reshape(1, 1).to(torch.int32)
+ 
+     def forward(self, x, rank=None):
+-        if 'moe' in _ABL:
+-            return torch.zeros_like(x), torch.zeros_like(x)
+         aff, eidx = self._route(x)
+         rank_id = self._rank_id()
+         T = x.shape[0]
+@@ -654,8 +627,6 @@
+             )
+         routed = outs[0] if len(outs) == 1 else torch.cat(outs, dim=0)
+         shared = _relu2(x @ self.shared_up_w) @ self.shared_down_w
+-        if 'ar' in _ABL:
+-            return routed, shared
+         if self.tp_group.world_size > 1:
+             routed = self.tp_group.all_reduce(routed)
+             shared = self.tp_group.all_reduce(shared)
+@@ -754,9 +725,6 @@
+ class ErgoForCausalLM(nn.Module):
+     def __init__(self, config: ErgoConfig):
+         super().__init__()
+-        from vllm_neuron.utils.hardware_config import get_logical_nc_config as _glnc
+-        import os as _o2
+-        print("ERGO_LNC effective=", _glnc(), "env=", _o2.environ.get("NEURON_LOGICAL_NC_CONFIG"), flush=True)
+         self.config = config
+         self.model = ErgoModel(config)
+         self.tp_group = get_tp_group()

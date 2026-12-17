@@ -1,0 +1,2 @@
+nki-library base: 7c9c5314a94c4e78c706d62c0237f6bfbcd8df3e
+vllm-neuron base: 77f7d037ac66196b95f65ff81f8fc0bbcaa8983e

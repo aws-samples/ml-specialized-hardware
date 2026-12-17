@@ -1,0 +1,2 @@
+[vllm.general_plugins]
+ergo = ergo_vllm_plugin:register
